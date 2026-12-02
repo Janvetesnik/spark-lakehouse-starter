@@ -9,7 +9,8 @@ Status semantics (shared by all checks):
 - violation and `severity == "ERROR"`              -> `FAIL`  (hard check, gate raises)
 
 Hard checks (ERROR) — Section 4.3 of `docs/STUDENT_ASSIGNMENT.md`:
-    check_expected_schema, check_not_null (framework), check_unique_key,
+    check_expected_schema, check_required_columns (Bronze), check_not_null (framework),
+    check_unique_key,
     check_non_empty_partition, check_scd2_no_overlaps, check_scd2_single_current,
     check_zero_null_eur, check_reconciliation
 Soft checks (WARN):
@@ -110,6 +111,36 @@ def check_expected_schema(
     )
 
 
+def check_required_columns(
+    df: DataFrame,
+    columns: Sequence[str],
+    *,
+    run_id: str,
+    batch_date: str | date,
+    layer: str,
+    table_name: str,
+    severity: str = "ERROR",
+) -> DQCheckResult:
+    """Verify that all `columns` exist in `df`, regardless of data type.
+
+    Used in Bronze, where raw values are kept as delivered (mostly strings), so a
+    type-strict `check_expected_schema` would be the wrong contract.
+    `failed_count` = missing columns, `total_count` = required columns.
+    """
+    required = list(dict.fromkeys(columns))
+    missing = [c for c in required if c not in df.columns]
+    return _result(
+        check_name="required_columns",
+        failed_count=len(missing),
+        total_count=len(required),
+        run_id=run_id,
+        batch_date=batch_date,
+        layer=layer,
+        table_name=table_name,
+        severity=severity,
+    )
+
+
 def check_unique_key(
     df: DataFrame,
     key_columns: Sequence[str],
@@ -149,6 +180,7 @@ def check_non_empty_partition(
     layer: str,
     table_name: str,
     allow_weekends_empty: bool = False,
+    allow_empty: bool = False,
     severity: str = "ERROR",
     partition_column: str = "_batch_date",
 ) -> DQCheckResult:
@@ -157,7 +189,9 @@ def check_non_empty_partition(
     If `partition_column` exists in `df`, only rows of `batch_date` are counted;
     otherwise `df` is treated as the already-filtered partition. With
     `allow_weekends_empty=True` (weekday-only `fx_rates`) an empty Saturday/Sunday
-    partition passes.
+    partition passes; with `allow_empty=True` (pulse datasets such as
+    `employee_surveys`, delivered only on wave days) any empty partition passes
+    while the row count is still logged.
     """
     parsed_date = _parse_batch_date(batch_date)
     scoped = (
@@ -167,7 +201,8 @@ def check_non_empty_partition(
     )
     row_count = scoped.count()
     is_weekend = parsed_date.weekday() >= 5
-    violated = row_count == 0 and not (allow_weekends_empty and is_weekend)
+    empty_allowed = allow_empty or (allow_weekends_empty and is_weekend)
+    violated = row_count == 0 and not empty_allowed
     return _result(
         check_name="non_empty_partition",
         failed_count=1 if violated else 0,

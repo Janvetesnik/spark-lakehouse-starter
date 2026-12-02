@@ -1,8 +1,9 @@
 """Parameterized daily Medallion Lakehouse DAG skeleton.
 
-Reference pipeline (`clients` Bronze -> Silver) is wired end-to-end.
-Remaining domain tasks, DQ gates, Gold marts, and reporting refresh are
-scaffolded as `EmptyOperator` TODO placeholders matching the dependency graph
+Wired end-to-end: landing-file sensing for all daily datasets, the complete Bronze
+layer (all 10 datasets), the Bronze DQ gate, the reference `clients` Silver job and
+the Silver DQ gate. Remaining Silver tasks, Gold marts, the Gold gate and the
+reporting refresh are `EmptyOperator` placeholders matching the dependency graph
 in `docs/STUDENT_ASSIGNMENT.md` (Section 4.4).
 """
 
@@ -36,6 +37,38 @@ def _on_task_failure(context: dict) -> None:
 # Silver tables whose audit records the `dq_silver_gate` currently requires.
 SILVER_GATE_TABLES: tuple[str, ...] = ("silver_clients",)
 
+SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+RUN_ARGS = '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+
+# Fails fast (with a readable list) when a mandatory landing file for `{{ ds }}` is
+# missing. `fx_rates` is weekday-only; `employee_surveys` is pulse-only (not required).
+SENSE_LANDING_FILES = """
+L="${LANDING_ROOT:-/opt/workspace/data/landing}"
+D="{{ ds }}"
+missing=0
+for f in clients/clients.csv projects/projects.csv survey_questions/survey_questions.json; do
+  [ -f "$L/$f" ] || { echo "MISSING full-load file: $f"; missing=1; }
+done
+for d in employees timesheets invoices expenses crm_events; do
+  ls "$L/$d/date=$D/"part-* >/dev/null 2>&1 || { echo "MISSING $d for $D"; missing=1; }
+done
+if [ "$(date -d "$D" +%u)" -le 5 ]; then
+  ls "$L/fx_rates/date=$D/"part-* >/dev/null 2>&1 || { echo "MISSING fx_rates for $D"; missing=1; }
+else
+  echo "fx_rates: $D is a weekend day, no file expected"
+fi
+if [ "$missing" -eq 0 ]; then echo "All mandatory landing files present for $D"; fi
+exit "$missing"
+"""
+
+
+def _bronze_task(job: str) -> BashOperator:
+    """Bronze ingestion task for `spark_jobs/bronze/<job>.py` (one `batch_date`)."""
+    return BashOperator(
+        task_id=job,
+        bash_command=SPARK_SUBMIT + f"/opt/workspace/spark_jobs/bronze/{job}.py " + RUN_ARGS,
+    )
+
 
 DEFAULT_ARGS = {
     "owner": "data-engineering",
@@ -55,35 +88,30 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
+    max_active_tasks=2,  # local stack: 2 worker cores, keep at most 2 Spark drivers at once
     tags=["lakehouse", "medallion", "spark"],
 ) as dag:
-    # TODO (Student Deliverable): Extend landing file checks to validate daily batch
-    # partitions for `employees`, `timesheets`, `invoices`, `expenses`, `crm_events`,
-    # and weekday-only `fx_rates` (skipping Saturdays/Sundays).
     sense_landing_files = BashOperator(
         task_id="sense_landing_files",
-        bash_command=(
-            'test -f "${LANDING_ROOT:-/opt/workspace/data/landing}/clients/clients.csv" '
-            '|| { echo "Missing clients.csv in LANDING_ROOT"; exit 1; }'
-        ),
+        bash_command=SENSE_LANDING_FILES,
     )
 
     with TaskGroup(group_id="bronze_ingest") as bronze_ingest:
-        ingest_clients = BashOperator(
-            task_id="ingest_clients",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                '/opt/workspace/spark_jobs/bronze/ingest_clients.py --batch-date "{{ ds }}"'
-            ),
-        )
-        # TODO: Replace these placeholders with BashOperator / SparkSubmitOperator tasks.
-        ingest_reference_todo = EmptyOperator(task_id="ingest_reference_todo")
-        ingest_hr_todo = EmptyOperator(task_id="ingest_hr_todo")
-        ingest_finance_todo = EmptyOperator(task_id="ingest_finance_todo")
-        ingest_crm_surveys_todo = EmptyOperator(task_id="ingest_crm_surveys_todo")
+        # One task per domain, running in parallel; each job audits its tables and fails
+        # on hard Bronze DQ violations (e.g. a missing mandatory daily partition).
+        ingest_clients = _bronze_task("ingest_clients")
+        ingest_reference = _bronze_task("ingest_reference")
+        ingest_hr = _bronze_task("ingest_hr")
+        ingest_finance = _bronze_task("ingest_finance")
+        ingest_crm_surveys = _bronze_task("ingest_crm_surveys")
 
-    # TODO: Wire Bronze DQ gate validating mandatory daily partitions & row counts.
-    dq_bronze_gate = EmptyOperator(task_id="dq_bronze_gate")
+    # Bronze DQ gate: all 10 Bronze tables must have audit records for `{{ ds }}` and no
+    # ERROR check may have failed (weekend fx_rates / non-wave surveys are logged as PASS).
+    dq_bronze_gate = BashOperator(
+        task_id="dq_bronze_gate",
+        bash_command=SPARK_SUBMIT + "/opt/workspace/dq/gate.py --layer bronze " + RUN_ARGS,
+        retries=0,
+    )
 
     with TaskGroup(group_id="silver_transform") as silver_transform:
         # Dimensions & FX rates
@@ -115,10 +143,10 @@ with DAG(
     dq_silver_gate = BashOperator(
         task_id="dq_silver_gate",
         bash_command=(
-            'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-            "/opt/workspace/dq/gate.py --layer silver "
-            '--batch-date "{{ ds }}" --run-id "{{ run_id }}" '
-            f'--tables "{",".join(SILVER_GATE_TABLES)}"'
+            SPARK_SUBMIT
+            + "/opt/workspace/dq/gate.py --layer silver "
+            + RUN_ARGS
+            + f' --tables "{",".join(SILVER_GATE_TABLES)}"'
         ),
         retries=0,
     )
