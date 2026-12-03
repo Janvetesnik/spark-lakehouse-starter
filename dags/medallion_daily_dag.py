@@ -35,7 +35,7 @@ def _on_task_failure(context: dict) -> None:
 
 
 # Silver tables whose audit records the `dq_silver_gate` currently requires.
-SILVER_GATE_TABLES: tuple[str, ...] = ("silver_clients",)
+SILVER_GATE_TABLES: tuple[str, ...] = ("silver_clients", "silver_fx_rates_daily")
 
 SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
 RUN_ARGS = '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
@@ -125,7 +125,12 @@ with DAG(
         )
         # TODO: Replace placeholders with actual Silver PySpark tasks.
         transform_employees_scd2_todo = EmptyOperator(task_id="transform_employees_scd2_todo")
-        transform_fx_rates_todo = EmptyOperator(task_id="transform_fx_rates_todo")
+        transform_fx_rates = BashOperator(
+            task_id="transform_fx_rates",
+            bash_command=(
+                SPARK_SUBMIT + "/opt/workspace/spark_jobs/silver/transform_fx_rates.py " + RUN_ARGS
+            ),
+        )
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
         transform_timesheets_todo = EmptyOperator(task_id="transform_timesheets_todo")
@@ -134,7 +139,7 @@ with DAG(
         transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
 
         transform_employees_scd2_todo >> transform_timesheets_todo
-        transform_fx_rates_todo >> transform_invoices_expenses_todo
+        transform_fx_rates >> transform_invoices_expenses_todo
         transform_clients >> transform_crm_events_todo
 
     # Silver DQ gate: fails on any ERROR/FAIL in `dq_audit_results` for `{{ ds }}` or when a
