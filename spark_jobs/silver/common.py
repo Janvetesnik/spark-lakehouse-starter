@@ -16,6 +16,7 @@ import argparse
 import uuid
 from collections.abc import Callable, Sequence
 
+from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
@@ -34,6 +35,7 @@ __all__ = [
     "use_corrected_time_parser",
     "write_daily_partition",
     "write_full_table",
+    "write_quarantine",
 ]
 
 
@@ -137,6 +139,19 @@ def collect_reasons(*rules: tuple[Column, str]) -> Column:
 def write_full_table(df: DataFrame, target_path: str) -> None:
     """Overwrite a table rebuilt from history (older versions stay in Delta time travel)."""
     df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(target_path)
+
+
+def write_quarantine(spark: SparkSession, df: DataFrame, path: str, batch_date: str) -> None:
+    """Replace the quarantine rows of `batch_date` (never duplicates on re-runs).
+
+    `df` must contain the `_batch_date` column the table is partitioned by.
+    """
+    if DeltaTable.isDeltaTable(spark, path):
+        DeltaTable.forPath(spark, path).delete(f"_batch_date = DATE '{batch_date}'")
+        if not df.isEmpty():
+            df.write.format("delta").mode("append").partitionBy("_batch_date").save(path)
+    else:
+        df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(path)
 
 
 # ---------------------------------------------------------------------------

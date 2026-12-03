@@ -40,6 +40,7 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
     "silver_clients",
     "silver_employees_scd2",
     "silver_timesheets",
+    "silver_fx_rates_daily",
 )
 
 SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
@@ -139,7 +140,7 @@ with DAG(
         # TODO: Replace placeholders with actual Silver PySpark tasks.
         # HR: SCD2 dimension first, timesheets need the current termination dates from it.
         transform_employees_scd2 = _silver_task("transform_employees_scd2")
-        transform_fx_rates_todo = EmptyOperator(task_id="transform_fx_rates_todo")
+        transform_fx_rates = _silver_task("transform_fx_rates")
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
         transform_timesheets = _silver_task("transform_timesheets")
@@ -148,7 +149,7 @@ with DAG(
         transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
 
         transform_employees_scd2 >> transform_timesheets
-        transform_fx_rates_todo >> transform_invoices_expenses_todo
+        transform_fx_rates >> transform_invoices_expenses_todo
         transform_clients >> transform_crm_events_todo
 
     # Silver DQ gate: fails on any ERROR/FAIL in `dq_audit_results` for `{{ ds }}` or when a
