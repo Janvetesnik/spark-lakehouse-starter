@@ -45,7 +45,7 @@ from dq.checks import (
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.bronze.common import write_daily_partition
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.silver.common import resolve_run_id, write_quarantine
+from spark_jobs.silver.common import default_run_id, write_quarantine
 
 EVENT_TYPES = ("page_view", "support_ticket", "contract_renewal", "api_call", "meeting_logged")
 SKEW_STRATEGIES = ("broadcast", "baseline")
@@ -198,7 +198,7 @@ def transform_crm_events(
 ) -> dict[str, int]:
     """Build `silver_crm_events` + `silver_quarantine/crm_events` for one batch date."""
     root = get_lakehouse_root(lakehouse_root)
-    resolved_run_id = resolve_run_id(batch_date, run_id)
+    resolved_run_id = run_id or default_run_id(batch_date)
     silver_path = join_path(root, "silver", "silver_crm_events")
     quarantine_path = join_path(root, "silver_quarantine", "crm_events")
     audit_path = join_path(root, "dq", "dq_audit_results")

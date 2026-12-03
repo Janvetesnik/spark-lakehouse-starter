@@ -1,9 +1,10 @@
 """Parameterized daily Medallion Lakehouse DAG skeleton.
 
 Wired end-to-end: landing-file sensing for all daily datasets, the complete Bronze
-layer (all 10 datasets), the Bronze DQ gate, the reference `clients` Silver job and
-the Silver DQ gate. Remaining Silver tasks, Gold marts, the Gold gate and the
-reporting refresh are `EmptyOperator` placeholders matching the dependency graph
+layer (all 10 datasets), the Bronze DQ gate, the Silver jobs `clients`,
+`employees_scd2` and `timesheets`, and the Silver DQ gate. Remaining Silver tasks,
+Gold marts, the Gold gate and the reporting refresh are `EmptyOperator` placeholders
+matching the dependency graph
 in `docs/STUDENT_ASSIGNMENT.md` (Section 4.4).
 """
 
@@ -35,7 +36,12 @@ def _on_task_failure(context: dict) -> None:
 
 
 # Silver tables whose audit records the `dq_silver_gate` currently requires.
-SILVER_GATE_TABLES: tuple[str, ...] = ("silver_clients", "silver_fx_rates_daily")
+SILVER_GATE_TABLES: tuple[str, ...] = (
+    "silver_clients",
+    "silver_employees_scd2",
+    "silver_timesheets",
+    "silver_fx_rates_daily",
+)
 
 SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
 RUN_ARGS = '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
@@ -60,6 +66,14 @@ fi
 if [ "$missing" -eq 0 ]; then echo "All mandatory landing files present for $D"; fi
 exit "$missing"
 """
+
+
+def _silver_task(job: str) -> BashOperator:
+    """Silver transformation task for `spark_jobs/silver/<job>.py` (one `batch_date`)."""
+    return BashOperator(
+        task_id=job,
+        bash_command=SPARK_SUBMIT + f"/opt/workspace/spark_jobs/silver/{job}.py " + RUN_ARGS,
+    )
 
 
 def _bronze_task(job: str) -> BashOperator:
@@ -124,21 +138,17 @@ with DAG(
             ),
         )
         # TODO: Replace placeholders with actual Silver PySpark tasks.
-        transform_employees_scd2_todo = EmptyOperator(task_id="transform_employees_scd2_todo")
-        transform_fx_rates = BashOperator(
-            task_id="transform_fx_rates",
-            bash_command=(
-                SPARK_SUBMIT + "/opt/workspace/spark_jobs/silver/transform_fx_rates.py " + RUN_ARGS
-            ),
-        )
+        # HR: SCD2 dimension first, timesheets need the current termination dates from it.
+        transform_employees_scd2 = _silver_task("transform_employees_scd2")
+        transform_fx_rates = _silver_task("transform_fx_rates")
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
-        transform_timesheets_todo = EmptyOperator(task_id="transform_timesheets_todo")
+        transform_timesheets = _silver_task("transform_timesheets")
         transform_invoices_expenses_todo = EmptyOperator(task_id="transform_invoices_expenses_todo")
         transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
         transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
 
-        transform_employees_scd2_todo >> transform_timesheets_todo
+        transform_employees_scd2 >> transform_timesheets
         transform_fx_rates >> transform_invoices_expenses_todo
         transform_clients >> transform_crm_events_todo
 

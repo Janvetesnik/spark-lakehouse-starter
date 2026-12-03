@@ -84,6 +84,27 @@ docker compose exec spark-master spark-submit \
   --batch-date 2026-01-01
 ```
 
+### HR Silver jobs (`silver_employees_scd2`, `silver_timesheets`)
+Bronze `employees` and `timesheets` must exist for the range. Always run the SCD2 job
+first (timesheets read the current termination dates from it). `--end-date` processes
+every day of an inclusive range in one Spark session, with the same result as one run per day.
+
+```bash
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/silver/transform_employees_scd2.py \
+  --batch-date 2026-01-01 --end-date 2026-01-14
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/silver/transform_timesheets.py \
+  --batch-date 2026-01-01 --end-date 2026-01-14
+# compare with docs/SANITY_CHECKS.md -> must print "RESULT: ALL OK"
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/scripts/check_silver_hr_counts.py
+```
+For the 200-day backfill use `--end-date 2026-07-19` for both jobs and
+`check_silver_hr_counts.py --start 2026-01-01 --end 2026-07-19`.
+`silver_employees_scd2` is rebuilt "as of" the processed `batch_date`: re-running an older
+day alone rebuilds the history up to that day, so finish a manual re-run with the latest day.
+
 ### Running Unit Tests
 ```bash
 docker compose run --rm spark-master pytest -v

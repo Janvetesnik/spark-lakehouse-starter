@@ -43,7 +43,7 @@ from dq.checks import (
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.bronze.common import write_daily_partition
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.silver.common import resolve_run_id, write_quarantine
+from spark_jobs.silver.common import default_run_id, write_quarantine
 
 SURVEY_WAVES: tuple[tuple[int, date, date], ...] = (
     (1, date(2026, 1, 9), date(2026, 1, 16)),
@@ -280,7 +280,7 @@ def transform_surveys(
 ) -> dict[str, int]:
     """Build the two survey Silver tables (+ quarantines) for one batch date."""
     root = get_lakehouse_root(lakehouse_root)
-    resolved_run_id = resolve_run_id(batch_date, run_id)
+    resolved_run_id = run_id or default_run_id(batch_date)
     audit_path = join_path(root, "dq", "dq_audit_results")
     paths = {
         "responses": join_path(root, "silver", "silver_survey_responses"),
