@@ -117,6 +117,26 @@ def test_non_empty_partition_handles_weekend_fx(spark) -> None:
     assert monday_missing.status == "FAIL"
 
 
+def test_required_columns_and_optional_empty_partition(spark, timesheets_df) -> None:
+    ok = checks.check_required_columns(
+        timesheets_df, ["ts_id", "hours"], layer="bronze", table_name="timesheets", **CTX
+    )
+    assert (ok.check_name, ok.status, ok.total_count) == ("required_columns", "PASS", 2)
+    bad = checks.check_required_columns(
+        timesheets_df, ["ts_id", "nope", "nope"], layer="bronze", table_name="t", **CTX
+    )
+    assert (bad.status, bad.failed_count, bad.total_count) == ("FAIL", 1, 2)
+
+    empty = spark.createDataFrame([], "_batch_date date")
+    common = {"run_id": "r", "layer": "bronze", "table_name": "employee_surveys"}
+    pulse = checks.check_non_empty_partition(
+        empty, batch_date="2026-01-05", allow_empty=True, **common
+    )
+    assert (pulse.status, pulse.total_count) == ("PASS", 0)
+    strict = checks.check_non_empty_partition(empty, batch_date="2026-01-05", **common)
+    assert strict.status == "FAIL"
+
+
 def test_scd2_no_overlaps_and_single_current(scd2_df) -> None:
     overlaps = checks.check_scd2_no_overlaps(scd2_df, **CTX)
     # E2 first version overlaps its successor; E3 duplicate open-ended versions overlap.
