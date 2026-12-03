@@ -297,11 +297,13 @@ sense_landing_files
 | Evidence | File |
 | :--- | :--- |
 | Full DAG green for Friday 2026-01-02 (Bronze, Bronze gate, HR Silver, Silver gate) | `docs/img/airflow_2026-01-02_graph_green.png` |
+| Full DAG green for Monday 2026-01-05 with all Silver tasks wired (HR, clients, FX, CRM events, surveys) and the Gold placeholders | `docs/img/airflow_2026-01-05_full_silver_green.png` |
 | Full DAG green for Saturday 2026-01-03 (no FX file) | `docs/img/airflow_2026-01-03_weekend_graph_green.png`, `docs/img/airflow_2026-01-03_details_success.png` |
 | Sensor log: "fx_rates: 2026-01-03 is a weekend day, no file expected" | `docs/img/airflow_weekend_sensor_log.png` |
 | Retry handling: `ingest_hr` try 1 killed (heartbeat), try 2 success | `docs/img/airflow_retry_ingest_hr.png` |
-| Re-run idempotency (Bronze days 1-14 twice: identical 25 metrics, audit 338 PASS / 30 WARN / 0 FAIL) | `docs/img/bronze_idempotency_rerun.png` |
+| Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
 
+![DAG run 2026-01-05](img/airflow_2026-01-05_full_silver_green.png)
 ![DAG run 2026-01-02](img/airflow_2026-01-02_graph_green.png)
 ![Retry of ingest_hr](img/airflow_retry_ingest_hr.png)
 

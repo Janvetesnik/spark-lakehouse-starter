@@ -196,7 +196,14 @@ A re-run therefore cannot duplicate rows.
 2. Re-ran `ingest_hr` and `ingest_finance` for the same 14 days.
 3. `check_bronze_counts.py` again: **identical** 25 metrics (`RESULT: ALL OK`) and **identical** audit (338 / 30 / 0). Job output identical too (e.g. 2026-01-14: `fx_rates=6, invoices=405, expenses=672`).
 
-Evidence: `docs/img/bronze_idempotency_rerun.png`. Every Silver job also has a unit test that
+4. Third check after the Airflow runs for 2026-01-02, 2026-01-03 and 2026-01-05 had rewritten
+   those Bronze partitions again: the 25 metrics are still identical (`RESULT: ALL OK`), the audit
+   shows **374 PASS / 30 WARN / 0 FAIL**. The +36 PASS rows are expected and are not duplicates:
+   Airflow also ran `ingest_clients` and `ingest_reference` for those 3 batch dates, which adds
+   3 reference tables (clients, projects, survey_questions) x 4 standard Bronze checks x 3 dates.
+   The WARN count (30) and FAIL count (0) did not change.
+
+Evidence: `docs/img/bronze_idempotency_rerun.png` (step 4). Every Silver job also has a unit test that
 runs it twice and compares the counts (`tests/test_silver_*.py`). Airflow retries are safe for
 the same reason: on 3 Dec, `ingest_hr` was killed and re-executed for 2026-01-03 without
 duplicating rows.
