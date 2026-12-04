@@ -47,6 +47,7 @@ REQUIRED_TABLES: dict[str, tuple[str, ...]] = {
         "silver_employees_scd2",
         "silver_timesheets",
         "silver_fx_rates_daily",
+        "silver_projects",
         "silver_invoices",
         "silver_expenses",
         "silver_crm_events",
