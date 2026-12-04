@@ -1,11 +1,12 @@
-"""Parameterized daily Medallion Lakehouse DAG skeleton.
+"""Parameterized daily Medallion Lakehouse DAG.
 
 Wired end-to-end: landing-file sensing for all daily datasets, the complete Bronze
 layer (all 10 datasets), the Bronze DQ gate, the Silver jobs `clients`,
-`employees_scd2` and `timesheets`, and the Silver DQ gate. Remaining Silver tasks,
-Gold marts, the Gold gate and the reporting refresh are `EmptyOperator` placeholders
-matching the dependency graph
-in `docs/STUDENT_ASSIGNMENT.md` (Section 4.4).
+`employees_scd2`, `timesheets`, `fx_rates`, `crm_events` and `surveys`, and the
+Silver DQ gate. `invoices_expenses`, the Gold marts and the reporting refresh are
+`EmptyOperator` placeholders matching the dependency graph in
+`docs/STUDENT_ASSIGNMENT.md` (Section 4.4). The Gold gate becomes a real gate as
+soon as the first table is added to `GOLD_GATE_TABLES`.
 """
 
 from __future__ import annotations
@@ -41,7 +42,15 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
     "silver_employees_scd2",
     "silver_timesheets",
     "silver_fx_rates_daily",
+    "silver_crm_events",
+    "silver_survey_responses",
+    "silver_survey_answers",
 )
+
+# Gold tables whose audit records the `dq_gold_gate` requires. While empty, the gate is a
+# no-op placeholder (no Gold mart exists yet); add each mart here in the PR that builds it
+# (full list: `dq.gate.REQUIRED_TABLES["gold"]`).
+GOLD_GATE_TABLES: tuple[str, ...] = ()
 
 SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
 RUN_ARGS = '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
@@ -129,28 +138,23 @@ with DAG(
 
     with TaskGroup(group_id="silver_transform") as silver_transform:
         # Dimensions & FX rates
-        transform_clients = BashOperator(
-            task_id="transform_clients",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/silver/transform_clients.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
-        )
-        # TODO: Replace placeholders with actual Silver PySpark tasks.
+        transform_clients = _silver_task("transform_clients")
         # HR: SCD2 dimension first, timesheets need the current termination dates from it.
         transform_employees_scd2 = _silver_task("transform_employees_scd2")
         transform_fx_rates = _silver_task("transform_fx_rates")
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
         transform_timesheets = _silver_task("transform_timesheets")
+        # TODO (Role B): replace with _silver_task("transform_invoices_expenses").
         transform_invoices_expenses_todo = EmptyOperator(task_id="transform_invoices_expenses_todo")
-        transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
-        transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
+        # CRM: broadcast join with silver_clients (skew strategy, docs/skew_evidence.md).
+        transform_crm_events = _silver_task("transform_crm_events")
+        # Surveys: responses + exploded answers; 0 rows on non-wave days is a valid result.
+        transform_surveys = _silver_task("transform_surveys")
 
         transform_employees_scd2 >> transform_timesheets
         transform_fx_rates >> transform_invoices_expenses_todo
-        transform_clients >> transform_crm_events_todo
+        transform_clients >> transform_crm_events
 
     # Silver DQ gate: fails on any ERROR/FAIL in `dq_audit_results` for `{{ ds }}` or when a
     # required table has no audit rows. Extend SILVER_GATE_TABLES as Silver jobs are implemented
@@ -176,8 +180,21 @@ with DAG(
             task_id="gold_employee_churn_features_todo"
         )
 
-    # TODO: Wire Gold DQ gate validating Gold mart schemas, primary keys & KPI sanity bounds.
-    dq_gold_gate = EmptyOperator(task_id="dq_gold_gate")
+    # Gold DQ gate: same mechanism as the Silver gate (fails on ERROR/FAIL or missing audit
+    # rows of the tables in GOLD_GATE_TABLES); a placeholder until the first mart exists.
+    if GOLD_GATE_TABLES:
+        dq_gold_gate = BashOperator(
+            task_id="dq_gold_gate",
+            bash_command=(
+                SPARK_SUBMIT
+                + "/opt/workspace/dq/gate.py --layer gold "
+                + RUN_ARGS
+                + f' --tables "{",".join(GOLD_GATE_TABLES)}"'
+            ),
+            retries=0,
+        )
+    else:
+        dq_gold_gate = EmptyOperator(task_id="dq_gold_gate")
 
     # TODO: Implement reporting cache/view refresh or verification check if applicable.
     refresh_reporting_layer = EmptyOperator(task_id="refresh_reporting_layer")
