@@ -11,6 +11,11 @@ Bronze contract (`docs/STUDENT_ASSIGNMENT.md`, Section 4.2.A):
   table (older snapshots stay available through Delta time travel).
 - DQ: every table writes its Bronze checks to `dq_audit_results` in ONE call; the
   job raises `DQGateFailedError` after auditing when a hard check fails.
+- Backfill (`--end-date`): days are processed in chunks (default 31). Per chunk every daily
+  table gets ONE Delta write (`replaceWhere _batch_date IN (...)` over the days that have
+  files), the checks run per day on the cached chunk and the audit is written once per
+  chunk. Results are identical to day-by-day runs, but the number of Delta commits drops
+  ~30x, which matters on a Windows bind mount where every commit lists `_delta_log`.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
+from functools import reduce
 
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
@@ -185,6 +191,21 @@ def write_daily_partition(df: DataFrame, target_path: str, batch_date: str) -> N
         df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(target_path)
 
 
+def write_daily_partitions(df: DataFrame, target_path: str, batch_dates: Sequence[str]) -> None:
+    """Atomically replace exactly the `_batch_date` partitions in `batch_dates` (one commit)."""
+    spark = df.sparkSession
+    if DeltaTable.isDeltaTable(spark, target_path):
+        days = ", ".join(f"DATE '{validate_batch_date(d)}'" for d in batch_dates)
+        (
+            df.write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", f"_batch_date IN ({days})")
+            .save(target_path)
+        )
+    else:
+        df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(target_path)
+
+
 def write_full_load(df: DataFrame, target_path: str) -> None:
     """Overwrite a full-load table (previous snapshots remain in Delta history)."""
     df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(target_path)
@@ -323,6 +344,134 @@ def ingest_datasets(
     return counts
 
 
+def _missing_day_result(
+    spark: SparkSession, dataset: BronzeDataset, batch_date: str, run_id: str
+) -> DQCheckResult:
+    """`non_empty_partition` for a day without files (same rule as `ingest_dataset`)."""
+    return check_non_empty_partition(
+        _empty_partition_df(spark, batch_date),
+        run_id=run_id,
+        batch_date=batch_date,
+        layer="bronze",
+        table_name=dataset.name,
+        allow_weekends_empty=dataset.weekdays_only,
+        allow_empty=dataset.optional,
+    )
+
+
+def ingest_dataset_days(
+    spark: SparkSession,
+    dataset: BronzeDataset,
+    days: Sequence[str],
+    *,
+    landing_root: str,
+    lakehouse_root: str,
+    run_id: str,
+) -> tuple[dict[str, int], list[DQCheckResult]]:
+    """Ingest several days of one DAILY dataset with a single Delta write.
+
+    Days without files are not touched (exactly like the single-day path) and only get
+    the `non_empty_partition` check. Returns (rows per day, DQ results); nothing is
+    audited here, the caller writes the audit once per chunk.
+    """
+    days = [validate_batch_date(d) for d in days]
+    target_path = join_path(lakehouse_root, "bronze", dataset.name)
+    loaded = [
+        d
+        for d in days
+        if has_data_files(spark, daily_partition_path(landing_root, dataset.name, d))
+    ]
+    counts = dict.fromkeys(days, 0)
+    results: list[DQCheckResult] = []
+    written: DataFrame | None = None
+    if loaded:
+        frames = [
+            add_metadata(
+                dataset.reader(spark, daily_partition_path(landing_root, dataset.name, d)), d
+            )
+            for d in loaded
+        ]
+        chunk_df = reduce(lambda a, b: a.unionByName(b, allowMissingColumns=True), frames)
+        write_daily_partitions(chunk_df, target_path, loaded)
+        written = (
+            spark.read.format("delta")
+            .load(target_path)
+            .filter(F.col("_batch_date").isin([date.fromisoformat(d) for d in loaded]))
+            .cache()
+        )
+        for row in written.groupBy("_batch_date").count().collect():
+            counts[row["_batch_date"].isoformat()] = int(row["count"])
+
+    for day in days:
+        if day in loaded and written is not None:
+            day_df = written.filter(F.col("_batch_date") == F.to_date(F.lit(day)))
+            results.extend(bronze_checks(day_df, dataset, run_id=run_id, batch_date=day))
+        else:
+            results.append(_missing_day_result(spark, dataset, day, run_id))
+    if written is not None:
+        written.unpersist()
+    return counts, results
+
+
+def ingest_datasets_range(
+    spark: SparkSession,
+    datasets: Sequence[BronzeDataset],
+    days: Sequence[str],
+    *,
+    landing_root: str | None = None,
+    lakehouse_root: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, dict[str, int]]:
+    """Ingest a chunk of days for several datasets: one write per daily table, one audit call.
+
+    Full-load datasets fall back to the single-day path (latest day of the chunk).
+    Returns `{batch_date: {dataset: rows}}` and enforces the DQ gate after auditing.
+    """
+    days = [validate_batch_date(d) for d in days]
+    resolved_landing = get_landing_root(landing_root)
+    resolved_lakehouse = get_lakehouse_root(lakehouse_root)
+    resolved_run_id = run_id or f"manual-{days[0]}-{days[-1]}-{uuid.uuid4().hex[:8]}"
+
+    per_day: dict[str, dict[str, int]] = {d: {} for d in days}
+    all_results: list[DQCheckResult] = []
+    for dataset in datasets:
+        if dataset.is_full_load:
+            rows, results = ingest_dataset(
+                spark,
+                dataset,
+                days[-1],
+                landing_root=resolved_landing,
+                lakehouse_root=resolved_lakehouse,
+                run_id=resolved_run_id,
+            )
+            per_day[days[-1]][dataset.name] = rows
+            all_results.extend(results)
+            continue
+        counts, results = ingest_dataset_days(
+            spark,
+            dataset,
+            days,
+            landing_root=resolved_landing,
+            lakehouse_root=resolved_lakehouse,
+            run_id=resolved_run_id,
+        )
+        for day, rows in counts.items():
+            per_day[day][dataset.name] = rows
+        all_results.extend(results)
+
+    write_audit_results(spark, all_results, audit_path_for(resolved_lakehouse))
+    enforce_dq_gate(all_results)
+    return per_day
+
+
+def chunked(days: Sequence[str], size: int) -> Iterator[list[str]]:
+    """Split `days` into consecutive chunks of at most `size` days."""
+    if size < 1:
+        raise ValueError("chunk size must be >= 1")
+    for start in range(0, len(days), size):
+        yield list(days[start : start + size])
+
+
 # ---------------------------------------------------------------------------
 # CLI shared by all Bronze jobs
 # ---------------------------------------------------------------------------
@@ -334,6 +483,12 @@ def parse_bronze_args(description: str) -> argparse.Namespace:
         default=None,
         help="Optional inclusive end date: ingest every day from --batch-date to --end-date "
         "in one Spark session (fast local backfill).",
+    )
+    parser.add_argument(
+        "--chunk-days",
+        type=int,
+        default=31,
+        help="Backfill only: days per chunk (one Delta write per table and chunk).",
     )
     parser.add_argument("--run-id", default=None, help="Orchestrator run identifier.")
     parser.add_argument("--landing-root", default=None, help="Override Landing Zone path.")
@@ -348,17 +503,35 @@ def run_bronze_cli(
 ) -> None:
     """Run a Bronze job for one day or an inclusive date range."""
     spark = get_spark_session(app_name)
+    # INFO logs of thousands of tiny stages flood the console (and slow it down); the
+    # job's own progress lines and DQ messages are printed regardless.
+    spark.sparkContext.setLogLevel("WARN")
     try:
-        for day in iter_dates(args.batch_date, args.end_date):
+        if not args.end_date or args.end_date == args.batch_date:
             counts = ingest_datasets(
                 spark,
                 datasets,
-                day,
+                args.batch_date,
                 landing_root=args.landing_root,
                 lakehouse_root=args.lakehouse_root,
                 run_id=args.run_id,
             )
             summary = ", ".join(f"{name}={rows}" for name, rows in counts.items())
-            print(f"[bronze] batch_date={day}: {summary}")
+            print(f"[bronze] batch_date={args.batch_date}: {summary}")
+            return
+        days = list(iter_dates(args.batch_date, args.end_date))
+        for chunk in chunked(days, getattr(args, "chunk_days", 31)):
+            per_day = ingest_datasets_range(
+                spark,
+                datasets,
+                chunk,
+                landing_root=args.landing_root,
+                lakehouse_root=args.lakehouse_root,
+                run_id=args.run_id,
+            )
+            for day in chunk:
+                summary = ", ".join(f"{name}={rows}" for name, rows in per_day[day].items())
+                print(f"[bronze] batch_date={day}: {summary}", flush=True)
+            print(f"[bronze] chunk {chunk[0]} .. {chunk[-1]} done ({len(chunk)} days)", flush=True)
     finally:
         spark.stop()

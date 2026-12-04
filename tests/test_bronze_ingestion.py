@@ -22,7 +22,9 @@ from pyspark.sql import types as T
 from dq.framework import DQGateFailedError
 from spark_jobs.bronze import ingest_crm_surveys, ingest_finance, ingest_hr, ingest_reference
 from spark_jobs.bronze.common import (
+    chunked,
     has_data_files,
+    ingest_datasets_range,
     iter_dates,
     json_array_reader,
     jsonl_reader,
@@ -365,3 +367,68 @@ def test_reference_full_loads_are_idempotent(spark, tmp_path: Path) -> None:
     assert projects.filter("project_id = 'PRJ_0002'").first()["budget_eur"] == "90000.50"
     questions = _bronze(spark, lakehouse, "survey_questions")
     assert questions.filter("question_id = 'Q01'").first()["scale_max"] == "10"
+
+
+def test_chunked_splits_days() -> None:
+    assert list(chunked(["a", "b", "c", "d", "e"], 2)) == [["a", "b"], ["c", "d"], ["e"]]
+    with pytest.raises(ValueError):
+        list(chunked(["a"], 0))
+
+
+def _audit_rows(spark: SparkSession, lakehouse: Path) -> set[tuple]:
+    return {
+        (r["batch_date"], r["table_name"], r["check_name"], r["status"], r["failed_count"],
+         r["total_count"])
+        for r in _audit(spark, lakehouse).collect()
+    }  # fmt: skip
+
+
+def test_range_backfill_matches_day_by_day_and_is_idempotent(spark, tmp_path: Path) -> None:
+    landing = tmp_path / "landing"
+    day_by_day, ranged = tmp_path / "lake_days", tmp_path / "lake_range"
+    for day in (FRIDAY, SATURDAY):
+        _write_invoices_expenses(landing, day)
+    _write_fx(landing, FRIDAY)  # weekend: no fx file
+
+    expected = {
+        day: ingest_finance.run(
+            spark, day, landing_root=str(landing), lakehouse_root=str(day_by_day)
+        )
+        for day in (FRIDAY, SATURDAY)
+    }
+    kwargs = {"landing_root": str(landing), "lakehouse_root": str(ranged)}
+    first = ingest_datasets_range(spark, ingest_finance.DATASETS, [FRIDAY, SATURDAY], **kwargs)
+    second = ingest_datasets_range(spark, ingest_finance.DATASETS, [FRIDAY, SATURDAY], **kwargs)
+    assert first == second == expected
+
+    for table in ("fx_rates", "invoices", "expenses"):
+        by_day = {
+            r["_batch_date"]: r["count"]
+            for r in _bronze(spark, day_by_day, table).groupBy("_batch_date").count().collect()
+        }
+        by_range = {
+            r["_batch_date"]: r["count"]
+            for r in _bronze(spark, ranged, table).groupBy("_batch_date").count().collect()
+        }
+        assert by_range == by_day  # identical rows per day, no duplicates after re-run
+    assert _audit_rows(spark, ranged) == _audit_rows(spark, day_by_day)
+    assert _audit(spark, ranged).count() == _audit(spark, day_by_day).count()
+
+
+def test_range_backfill_fails_hard_after_auditing_the_chunk(spark, tmp_path: Path) -> None:
+    landing, lakehouse = _roots(tmp_path)
+    _write_invoices_expenses(landing, MONDAY)  # fx_rates missing on a weekday
+
+    with pytest.raises(DQGateFailedError, match="fx_rates.non_empty_partition"):
+        ingest_datasets_range(
+            spark,
+            ingest_finance.DATASETS,
+            [MONDAY],
+            landing_root=str(landing),
+            lakehouse_root=str(lakehouse),
+        )
+    assert _bronze(spark, lakehouse, "invoices").count() == 2
+    failed = _audit(spark, lakehouse).filter("status = 'FAIL'").collect()
+    assert [(r["table_name"], r["check_name"]) for r in failed] == [
+        ("fx_rates", "non_empty_partition")
+    ]
