@@ -15,7 +15,7 @@ from reporting.db import (
     get_table_row_count,
     table_exists,
 )
-from reporting.views import dq_health
+from reporting.views import comment_insights, dq_health
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
@@ -34,6 +34,7 @@ EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("Gold", "gold/gold_client_engagement", "CRM events, API latency & ARR delta"),
     ("Gold", "gold/gold_hr_enps_analytics", "eNPS, Q02-Q10 drivers & attrition"),
     ("Gold", "gold/gold_employee_churn_features", "Point-in-time ML churn features"),
+    ("Gold", "gold/gold_survey_comment_sentiment", "Comment sentiment & topics (NLP bonus)"),
 ]
 
 
@@ -125,6 +126,8 @@ def main() -> None:
             "- Attrition breakdown by department, `work_mode`, and `compa_ratio` bucket\n"
             "- Filterable written employee comments"
         )
+        # NLP bonus section (Role D); Role A moves this call into reporting/views/hr.py.
+        comment_insights.render()
 
     with tab_crm:
         st.subheader("CRM Client Engagement (TODO)")
