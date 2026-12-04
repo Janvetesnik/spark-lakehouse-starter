@@ -80,6 +80,9 @@ and `gold_survey_comment_sentiment` is in `GOLD_GATE_TABLES`, so `dq_gold_gate` 
 builds an empty mart with a PASS audit instead of failing
 (`test_run_on_lakehouse_without_survey_tables_builds_empty_mart`).
 
+Airflow evidence (4 Dec 2026): the full DAG run for 2026-01-14 incl. `build_survey_comment_sentiment`
+and the real `dq_gold_gate` is green: `docs/img/airflow_2026-01-14_gold_nlp_green.png`.
+
 ## 8. Limitations
 - English lexicon only; sarcasm and domain idioms are not detected.
 - The comments are synthetic, so there is no labelled ground truth; quality is shown by the
