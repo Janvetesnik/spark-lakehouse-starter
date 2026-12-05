@@ -20,7 +20,12 @@ from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from spark_jobs.bronze.common import iter_dates, validate_batch_date, write_daily_partition
+from spark_jobs.bronze.common import (
+    chunked,
+    iter_dates,
+    validate_batch_date,
+    write_daily_partition,
+)
 from spark_jobs.common.spark_session import get_spark_session, join_path
 
 __all__ = [
@@ -154,6 +159,22 @@ def write_quarantine(spark: SparkSession, df: DataFrame, path: str, batch_date: 
         df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(path)
 
 
+def write_quarantine_partitions(
+    spark: SparkSession, df: DataFrame, path: str, batch_dates: Sequence[str]
+) -> None:
+    """Replace the quarantine rows of all `batch_dates` (chunked backfill: one delete, one append).
+
+    Same result as calling `write_quarantine` once per day.
+    """
+    if DeltaTable.isDeltaTable(spark, path):
+        days = ", ".join(f"DATE '{validate_batch_date(d)}'" for d in batch_dates)
+        DeltaTable.forPath(spark, path).delete(f"_batch_date IN ({days})")
+        if not df.isEmpty():
+            df.write.format("delta").mode("append").partitionBy("_batch_date").save(path)
+    else:
+        df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(path)
+
+
 # ---------------------------------------------------------------------------
 # CLI shared by Silver jobs
 # ---------------------------------------------------------------------------
@@ -165,6 +186,13 @@ def parse_silver_args(description: str) -> argparse.Namespace:
         default=None,
         help="Optional inclusive end date: process every day from --batch-date to --end-date "
         "in one Spark session (fast local backfill, same result as one run per day).",
+    )
+    parser.add_argument(
+        "--chunk-days",
+        type=int,
+        default=31,
+        help="Days per chunk for jobs with a chunked range mode (one Delta write per table "
+        "and chunk); ignored by jobs without it and for single-day runs.",
     )
     parser.add_argument("--run-id", default=None, help="Orchestrator run identifier.")
     parser.add_argument("--lakehouse-root", default=None, help="Override Lakehouse root path.")
@@ -184,6 +212,40 @@ def run_silver_cli(
             counts = run(spark, day, lakehouse_root=args.lakehouse_root, run_id=args.run_id)
             summary = ", ".join(f"{k}={v}" for k, v in counts.items())
             print(f"[silver] {label} batch_date={day}: {summary}")
+    finally:
+        spark.stop()
+
+
+def run_silver_cli_chunked(
+    app_name: str,
+    run: Callable[..., dict[str, int]],
+    run_chunk: Callable[..., dict[str, dict[str, int]]],
+    args: argparse.Namespace,
+    label: str,
+) -> None:
+    """Like `run_silver_cli`, but a date range is processed in chunks with `run_chunk`.
+
+    A single day (Airflow) uses `run` unchanged. A range is split into chunks of
+    `--chunk-days`; each chunk writes every table once and the audit once, which keeps
+    long backfills from slowing down as the Delta logs grow. Same result as day by day.
+    """
+    spark = get_spark_session(app_name)
+    try:
+        days = list(iter_dates(validate_batch_date(args.batch_date), args.end_date))
+        if len(days) == 1:
+            counts = run(spark, days[0], lakehouse_root=args.lakehouse_root, run_id=args.run_id)
+            summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+            print(f"[silver] {label} batch_date={days[0]}: {summary}")
+            return
+        spark.sparkContext.setLogLevel("WARN")
+        for chunk in chunked(days, args.chunk_days):
+            per_day = run_chunk(
+                spark, chunk, lakehouse_root=args.lakehouse_root, run_id=args.run_id
+            )
+            for day in chunk:
+                summary = ", ".join(f"{k}={v}" for k, v in per_day[day].items())
+                print(f"[silver] {label} batch_date={day}: {summary}")
+            print(f"[silver] {label} chunk {chunk[0]} .. {chunk[-1]} done ({len(chunk)} days)")
     finally:
         spark.stop()
 

@@ -38,11 +38,20 @@ Duplicates (Section 4 of `docs/architecture.md`):
 
 Idempotency: both facts and their quarantine replace only their `_batch_date = D` partition.
 DQ: one audit call per table; `reconciliation`: source = valid + quarantined + deduplicated.
+
+Range backfills (`--end-date`, CLI only) use `run_chunk`: chunks of `--chunk-days` days. Every
+day is still evaluated exactly as in `run` (same functions, same late-duplicate rule, same
+per-day DQ checks on the stored rows), but each table, its quarantine and the audit are
+written once per chunk instead of once per day. The late-duplicate rule uses the first
+Bronze delivery of every key, so a key is "earlier" for day D exactly when it was first
+delivered before D, also inside a chunk. A single day (Airflow) still runs `run`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+from functools import reduce
 
 from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession, Window
@@ -59,7 +68,7 @@ from dq.checks import (
     check_zero_null_eur,
 )
 from dq.framework import DQCheckResult, check_not_null, enforce_dq_gate, write_audit_results
-from spark_jobs.bronze.common import audit_path_for, validate_batch_date
+from spark_jobs.bronze.common import audit_path_for, validate_batch_date, write_daily_partitions
 from spark_jobs.common.spark_session import get_lakehouse_root
 from spark_jobs.silver.common import (
     bronze_path,
@@ -71,13 +80,14 @@ from spark_jobs.silver.common import (
     parse_silver_args,
     quarantine_path,
     read_bronze_partition,
-    run_silver_cli,
+    run_silver_cli_chunked,
     silver_path,
     unparseable,
     use_corrected_time_parser,
     write_daily_partition,
     write_full_table,
     write_quarantine,
+    write_quarantine_partitions,
 )
 
 FX_TABLE = "silver_fx_rates_daily"
@@ -634,9 +644,210 @@ def run(
     return counts
 
 
+# ---------------------------------------------------------------------------
+# Chunked range backfill (CLI --end-date): same result as `run` day by day
+# ---------------------------------------------------------------------------
+def _first_delivery(
+    spark: SparkSession, root: str, dataset: str, key: str, last_day: str
+) -> DataFrame:
+    """`(key, _first_batch_date)`: the first Bronze partition (<= `last_day`) of every key."""
+    return (
+        spark.read.format("delta")
+        .load(bronze_path(root, dataset))
+        .filter(F.col("_batch_date") <= F.to_date(F.lit(last_day)))
+        .select(clean_str(key).alias(key), "_batch_date")
+        .filter(F.col(key).isNotNull())
+        .groupBy(key)
+        .agg(F.min("_batch_date").alias("_first_batch_date"))
+    )
+
+
+def _keys_before(first_delivery: DataFrame, key: str, batch_date: str) -> DataFrame:
+    """Keys delivered before `batch_date` (equals `_earlier_keys` for that day)."""
+    return first_delivery.filter(F.col("_first_batch_date") < F.to_date(F.lit(batch_date))).select(
+        key
+    )
+
+
+def _bronze_days(spark: SparkSession, root: str, dataset: str, days: list[str]) -> DataFrame:
+    return (
+        spark.read.format("delta")
+        .load(bronze_path(root, dataset))
+        .filter(F.col("_batch_date").isin([date.fromisoformat(d) for d in days]))
+    )
+
+
+def _stored_days(spark: SparkSession, path: str, days: list[str]) -> DataFrame:
+    return (
+        spark.read.format("delta")
+        .load(path)
+        .filter(F.col("_batch_date").isin([date.fromisoformat(d) for d in days]))
+    )
+
+
+def _on_day(df: DataFrame, day: str) -> DataFrame:
+    return df.filter(F.col("_batch_date") == F.to_date(F.lit(day)))
+
+
+def _union(frames: list[DataFrame]) -> DataFrame:
+    return reduce(lambda a, b: a.unionByName(b), frames)
+
+
+def run_chunk(
+    spark: SparkSession,
+    days: list[str],
+    lakehouse_root: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, dict[str, int]]:
+    """Process `days` like `run` per day, but write every table and the audit once.
+
+    Returns the per-day counts of `run`. The DQ gate is enforced after the whole chunk has
+    been written and audited (same as the chunked Bronze backfill).
+    """
+    days = [validate_batch_date(d) for d in days]
+    root = get_lakehouse_root(lakehouse_root)
+    run_id = run_id or default_run_id(f"{days[0]}..{days[-1]}")
+    use_corrected_time_parser(spark)
+    audit_path = audit_path_for(root)
+
+    fx_path = silver_path(root, FX_TABLE)
+    if not DeltaTable.isDeltaTable(spark, fx_path):
+        raise RuntimeError(
+            f"{fx_path} does not exist: run transform_fx_rates for {days[-1]} first."
+        )
+    fx_daily = spark.read.format("delta").load(fx_path).cache()
+
+    def ctx(table: str, day: str) -> dict[str, str]:
+        return {"run_id": run_id, "batch_date": day, "layer": "silver", "table_name": table}
+
+    results: list[DQCheckResult] = []
+    caches: list[DataFrame] = [fx_daily]
+
+    # 1. silver_projects: the full load is the same for every day -> written once,
+    #    audited for every day (the Silver gate of each day needs its audit rows).
+    projects = build_silver_projects(spark.read.format("delta").load(bronze_path(root, "projects")))
+    write_full_table(
+        projects.valid.withColumn("_silver_updated_at", F.current_timestamp()),
+        silver_path(root, PROJECTS_TABLE),
+    )
+    write_full_table(
+        projects.quarantine.withColumn("_quarantined_at", F.current_timestamp()),
+        quarantine_path(root, "projects"),
+    )
+    stored_projects = spark.read.format("delta").load(silver_path(root, PROJECTS_TABLE)).cache()
+    caches.append(stored_projects)
+    projects_quarantined = projects.quarantine.count()
+    for day in days:
+        results += projects_checks(
+            projects, stored_projects, projects_quarantined, **ctx(PROJECTS_TABLE, day)
+        )
+
+    # 2. silver_invoices
+    first_inv = _first_delivery(spark, root, "invoices", "inv_id", days[-1]).cache()
+    bronze_inv = _bronze_days(spark, root, "invoices", days).cache()
+    caches += [first_inv, bronze_inv]
+    inv_splits = {
+        day: build_silver_invoices(
+            _on_day(bronze_inv, day),
+            stored_projects,
+            fx_daily,
+            _keys_before(first_inv, "inv_id", day),
+        )
+        for day in days
+    }
+    write_daily_partitions(
+        _union([inv_splits[d].valid for d in days]).withColumn(
+            "_silver_updated_at", F.current_timestamp()
+        ),
+        silver_path(root, INVOICES_TABLE),
+        days,
+    )
+    write_quarantine_partitions(
+        spark,
+        _union([inv_splits[d].quarantine for d in days]).withColumn(
+            "_quarantined_at", F.current_timestamp()
+        ),
+        quarantine_path(root, "invoices"),
+        days,
+    )
+    stored_inv = _stored_days(spark, silver_path(root, INVOICES_TABLE), days).cache()
+    stored_inv_q = _stored_days(spark, quarantine_path(root, "invoices"), days).cache()
+    caches += [stored_inv, stored_inv_q]
+
+    # 3. silver_expenses
+    first_exp = _first_delivery(spark, root, "expenses", "exp_id", days[-1]).cache()
+    bronze_exp = _bronze_days(spark, root, "expenses", days).cache()
+    caches += [first_exp, bronze_exp]
+    exp_splits = {
+        day: build_silver_expenses(
+            _on_day(bronze_exp, day),
+            fx_daily,
+            _keys_before(first_exp, "exp_id", day),
+        )
+        for day in days
+    }
+    write_daily_partitions(
+        _union([exp_splits[d].valid for d in days]).withColumn(
+            "_silver_updated_at", F.current_timestamp()
+        ),
+        silver_path(root, EXPENSES_TABLE),
+        days,
+    )
+    write_quarantine_partitions(
+        spark,
+        _union([exp_splits[d].quarantine for d in days]).withColumn(
+            "_quarantined_at", F.current_timestamp()
+        ),
+        quarantine_path(root, "expenses"),
+        days,
+    )
+    stored_exp = _stored_days(spark, silver_path(root, EXPENSES_TABLE), days).cache()
+    stored_exp_q = _stored_days(spark, quarantine_path(root, "expenses"), days).cache()
+    caches += [stored_exp, stored_exp_q]
+
+    # 4. DQ per day on what was stored, then ONE audit write for the whole chunk
+    per_day: dict[str, dict[str, int]] = {}
+    projects_count = stored_projects.count()
+    for day in days:
+        inv_valid, inv_q = _on_day(stored_inv, day), _on_day(stored_inv_q, day)
+        exp_valid = _on_day(stored_exp, day)
+        exp_quarantined = _on_day(stored_exp_q, day).count()
+        results += invoices_checks(
+            inv_splits[day],
+            _on_day(bronze_inv, day),
+            inv_valid,
+            inv_q,
+            **ctx(INVOICES_TABLE, day),
+        )
+        results += expenses_checks(
+            exp_splits[day],
+            _on_day(bronze_exp, day),
+            exp_valid,
+            exp_quarantined,
+            **ctx(EXPENSES_TABLE, day),
+        )
+        per_day[day] = {
+            "projects": projects_count,
+            "invoices_valid": inv_valid.count(),
+            "invoices_quarantined": inv_q.count(),
+            "invoices_dedup": inv_splits[day].deduplicated,
+            "expenses_valid": exp_valid.count(),
+            "expenses_quarantined": exp_quarantined,
+            "expenses_dedup": exp_splits[day].deduplicated,
+        }
+    write_audit_results(spark, results, audit_path)
+
+    for df in caches:
+        df.unpersist()
+    enforce_dq_gate(results)
+    return per_day
+
+
 def main() -> None:
     args = parse_silver_args("Build silver_projects, silver_invoices and silver_expenses.")
-    run_silver_cli("silver-transform-invoices-expenses", run, args, label="invoices_expenses")
+    run_silver_cli_chunked(
+        "silver-transform-invoices-expenses", run, run_chunk, args, label="invoices_expenses"
+    )
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ Run inside the Spark container after building Bronze for 2026-01-01..2026-01-14 
         /opt/workspace/scripts/check_silver_finance_counts.py
 
 Exit code 1 if any value differs from the expected numbers (Days 1-14, v0.3.1).
+With `--start 2026-01-01 --end 2026-07-19` it checks the documented 200-day totals
+(SANITY section 1.C: 62,480 invoices, 101,491 expenses, 800 projects, no NULL `amount_eur`).
 """
 
 from __future__ import annotations
@@ -38,6 +40,15 @@ EXPECTED: dict[str, int] = {
     "expenses raw rows": 7_191,
     "silver_expenses rows": 6_552,
     "expenses removed as duplicates (derived)": 639,
+    "silver_expenses NULL amount_eur": 0,
+}
+
+# docs/SANITY_CHECKS.md v0.3.1, section 1.C (full 200 days): only the documented totals.
+EXPECTED_200_DAYS: dict[str, int] = {
+    "silver_projects rows": 800,
+    "invoices raw rows": 62_480,
+    "silver_invoices NULL amount_eur": 0,
+    "expenses raw rows": 101_491,
     "silver_expenses NULL amount_eur": 0,
 }
 
@@ -101,12 +112,16 @@ def main() -> None:
             - in_range(load("silver_quarantine", "expenses")).count(),
             "silver_expenses NULL amount_eur": exp.filter("amount_eur IS NULL").count(),
         }
-        compare = (args.start, args.end) == ("2026-01-01", "2026-01-14")
+        expected_set = {
+            ("2026-01-01", "2026-01-14"): EXPECTED,
+            ("2026-01-01", "2026-07-19"): EXPECTED_200_DAYS,
+        }.get((args.start, args.end), {})
+        compare = bool(expected_set)
 
         print(f"\nSilver finance sanity check {args.start} .. {args.end}")
         print(f"{'metric':42} {'actual':>10} {'expected':>10}  result")
         for label, actual in metrics.items():
-            expected = EXPECTED.get(label) if compare else None
+            expected = expected_set.get(label)
             if expected is None:
                 result, shown = "", "-"
             else:
