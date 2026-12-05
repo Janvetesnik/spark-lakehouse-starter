@@ -1,13 +1,13 @@
 """Parameterized daily Medallion Lakehouse DAG.
 
 Wired end-to-end: landing-file sensing for all daily datasets, the complete Bronze
-layer (all 10 datasets), the Bronze DQ gate, the Silver jobs `clients`,
-`employees_scd2`, `timesheets`, `fx_rates`, `crm_events` and `surveys`, and the
-Silver DQ gate. `invoices_expenses`, the Gold marts and the reporting refresh are
-`EmptyOperator` placeholders matching the dependency graph in
-`docs/STUDENT_ASSIGNMENT.md` (Section 4.4). The first Gold task is the NLP bonus mart
-`gold_survey_comment_sentiment`, so `dq_gold_gate` is already a real gate; each further
-mart is added to `GOLD_GATE_TABLES` in the PR that builds it.
+layer (all 10 datasets), the Bronze DQ gate, all Silver jobs (`clients`,
+`employees_scd2`, `timesheets`, `fx_rates`, `invoices_expenses`, `crm_events`,
+`surveys`) and the Silver DQ gate. Gold tasks: `gold_department_finance` and the NLP
+bonus mart `gold_survey_comment_sentiment`, both checked by the real `dq_gold_gate`.
+The other Gold marts and the reporting refresh are `EmptyOperator` placeholders matching
+the dependency graph in `docs/STUDENT_ASSIGNMENT.md` (Section 4.4); each further mart is
+added to `GOLD_GATE_TABLES` in the PR that builds it.
 """
 
 from __future__ import annotations
@@ -54,7 +54,10 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
 # Gold tables whose audit records the `dq_gold_gate` requires. While empty, the gate is a
 # no-op placeholder; add each mart here in the PR that builds it
 # (full list: `dq.gate.REQUIRED_TABLES["gold"]`).
-GOLD_GATE_TABLES: tuple[str, ...] = ("gold_survey_comment_sentiment",)
+GOLD_GATE_TABLES: tuple[str, ...] = (
+    "gold_department_finance",
+    "gold_survey_comment_sentiment",
+)
 
 SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
 RUN_ARGS = '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
@@ -185,7 +188,8 @@ with DAG(
     with TaskGroup(group_id="gold_marts") as gold_marts:
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
         gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
-        gold_department_finance_todo = EmptyOperator(task_id="gold_department_finance_todo")
+        # Department expenses, point-in-time headcount and billable utilization (B5).
+        build_department_finance = _gold_task("build_department_finance")
         gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
         gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
         gold_employee_churn_features_todo = EmptyOperator(

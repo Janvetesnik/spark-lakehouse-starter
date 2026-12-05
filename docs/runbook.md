@@ -148,6 +148,36 @@ For the 200-day backfill use `--end-date 2026-07-19` for both jobs and
 `silver_employees_scd2` is rebuilt "as of" the processed `batch_date`: re-running an older
 day alone rebuilds the history up to that day, so finish a manual re-run with the latest day.
 
+#### Finance Silver job (`silver_projects`, `silver_invoices`, `silver_expenses`)
+Needs `silver_fx_rates_daily` up to the last processed day, so run `transform_fx_rates` first.
+```bash
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/silver/transform_fx_rates.py --batch-date 2026-01-14
+docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/silver/transform_invoices_expenses.py \
+  --batch-date 2026-01-01 --end-date 2026-01-14
+# compare with docs/SANITY_CHECKS.md -> must print "RESULT: ALL OK"
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/scripts/check_silver_finance_counts.py
+```
+The range is processed day by day (about 10-12 min per day on a 2-core laptop, days 1-14 about 2.5 h), so run it when the PC can stay on.
+
+### 3.2.1 Gold
+Gold marts are rebuilt from Silver (`_batch_date <= --batch-date`) and overwritten, so one call
+with the last day is enough. Each mart writes its `gold` audit rows; then run the Gold gate.
+```bash
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/gold/build_department_finance.py --batch-date 2026-01-14
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/gold/build_survey_comment_sentiment.py --batch-date 2026-01-14
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/dq/gate.py --layer gold --batch-date 2026-01-14 \
+  --tables gold_department_finance,gold_survey_comment_sentiment
+```
+`build_department_finance` prints `[gold] gold_department_finance batch_date=...: rows=...,
+expenses=..., departments=..., months=...`; `expenses` must equal the number of
+`silver_expenses` rows up to the batch date (reconciliation check).
+
 ### 3.3 DQ layer gate (manually)
 ```bash
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/dq/gate.py --layer silver --batch-date 2026-01-02 --tables silver_clients,silver_employees_scd2
