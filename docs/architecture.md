@@ -91,6 +91,13 @@ Implemented once in `spark_jobs/bronze/common.py` and used by all 5 Bronze jobs.
   0 rows. A missing mandatory weekday partition fails the job and the Bronze gate.
 - **Verified (3 Dec 2026):** `scripts/check_bronze_counts.py` = `RESULT: ALL OK` (25 metrics =
   SANITY v0.3.1 §1.A/B) on the first run and again after a full re-run of the same days.
+- **Backfill mode (`--end-date`):** days are processed in 31-day chunks with ONE Delta write per
+  table and chunk (`replaceWhere _batch_date IN (...)` over the days that have files) and one
+  audit write per chunk; checks still run per day. Day-by-day Delta commits on the Windows bind
+  mount made a 200-day backfill take > 1 day (each commit lists the growing `_delta_log`);
+  chunked it takes ≈ 1.5 h. A unit test proves both modes produce identical rows and audit.
+- **Verified for all 200 days (4 Dec 2026):** `RESULT: ALL OK`, Bronze audit 4,522 PASS /
+  400 WARN / 0 FAIL.
 
 ---
 
@@ -301,6 +308,7 @@ sense_landing_files
 | Full DAG green for Saturday 2026-01-03 (no FX file) | `docs/img/airflow_2026-01-03_weekend_graph_green.png`, `docs/img/airflow_2026-01-03_details_success.png` |
 | Sensor log: "fx_rates: 2026-01-03 is a weekend day, no file expected" | `docs/img/airflow_weekend_sensor_log.png` |
 | Retry handling: `ingest_hr` try 1 killed (heartbeat), try 2 success | `docs/img/airflow_retry_ingest_hr.png` |
+| Full 200-day Bronze backfill (chunked): `RESULT: ALL OK`, 4,522 PASS / 400 WARN / 0 FAIL, 83 min | `docs/img/bronze_200d_backfill_all_ok.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
 
 ![DAG run 2026-01-05](img/airflow_2026-01-05_full_silver_green.png)

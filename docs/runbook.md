@@ -73,7 +73,11 @@ partitions (weekdays only) and `employee_surveys` **16** (pulse waves only).
 All jobs run inside `spark-master` against the local cluster. Every job takes
 `--batch-date YYYY-MM-DD` (and `--run-id`). Bronze and HR Silver jobs also accept `--end-date`
 (inclusive), which processes a whole range in one Spark session. That is much faster than one
-run per day and gives the same result.
+run per day and gives the same result. Bronze ranges are processed in chunks of 31 days
+(`--chunk-days`): per chunk every daily table gets ONE Delta write
+(`replaceWhere _batch_date IN (...)`), the checks run per day on the cached chunk and the audit
+is written once. Tests prove the result equals day-by-day ingestion
+(`test_range_backfill_matches_day_by_day_and_is_idempotent`).
 
 ### 3.1 Bronze (all 10 datasets)
 ```bash
@@ -93,8 +97,23 @@ These are expected:
 - `employee_surveys=0` outside the pulse waves;
 - `[DQ WARN] ... duplicate_rate_...` lines (planted duplicates).
 
-**Measured on a 2-core laptop (days 1-14):** `ingest_hr` ≈ 13 min, `ingest_finance` ≈ 20 min,
-`ingest_crm_surveys` ≈ 18 min; full loads ≈ 1–2 min each.
+**Measured on a 2-core laptop (days 1-14, before chunking):** `ingest_hr` ≈ 13 min,
+`ingest_finance` ≈ 20 min, `ingest_crm_surveys` ≈ 18 min; full loads ≈ 1–2 min each.
+
+**Full 200-day backfill (chunked, 4 Dec 2026):**
+```bash
+# -e SPARK_EVENT_LOG_DIR= switches the Spark event log off for long backfills (see §7)
+docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/spark_jobs/bronze/ingest_finance.py --batch-date 2026-01-01 --end-date 2026-07-19
+docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/spark_jobs/bronze/ingest_hr.py --batch-date 2026-01-01 --end-date 2026-07-19
+docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/spark_jobs/bronze/ingest_crm_surveys.py --batch-date 2026-01-01 --end-date 2026-07-19
+docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/scripts/check_bronze_counts.py --start 2026-01-01 --end 2026-07-19
+```
+- one 31-day chunk ≈ 5–6 min (`ingest_finance` 2026-01: 6.1 min), each chunk prints
+  `[bronze] chunk <from> .. <to> done (31 days)`;
+- finance Feb–Jul + HR Apr–Jul + CRM/surveys 200 days + the 200-day check: **83 min**
+  (09:42 → 11:05), result `RESULT: ALL OK`, Bronze audit **4,522 PASS / 400 WARN / 0 FAIL**;
+- the same work day-by-day (before chunking) slowed down to ≈ 5 min per day after ~100 days
+  (≈ 8.7 h for 84 HR days), see troubleshooting.
 
 ### 3.2 Silver
 Order: dimensions and FX first, then facts.
@@ -166,9 +185,9 @@ uv run ruff format --check .
 
 **Measured durations (2-core laptop, 3 Dec 2026):** one full DAG run (5 Bronze jobs, Bronze
 gate, 3 Silver jobs, Silver gate) ≈ 25–55 min per logical day. Each task is a separate Spark
-application, and at most 2 run at once. For large ranges (14 or 200 days) use the
-`--end-date` CLI of §3 (minutes per job instead of hours). Use Airflow runs for single days,
-re-runs and the holdout.
+application, and at most 2 run at once. For large ranges (14 or 200 days) use the chunked
+`--end-date` CLI of §3.1 (all 200 days of Bronze in about 1.5 h). Use Airflow runs for single
+days, re-runs and the holdout.
 
 ### 4.1 Holdout procedure (70 days, 2026-07-20 – 2026-09-27)
 1. Put the new daily partitions into `./data/landing/<dataset>/date=YYYY-MM-DD/`. The holdout has
@@ -202,6 +221,13 @@ A re-run therefore cannot duplicate rows.
    Airflow also ran `ingest_clients` and `ingest_reference` for those 3 batch dates, which adds
    3 reference tables (clients, projects, survey_questions) x 4 standard Bronze checks x 3 dates.
    The WARN count (30) and FAIL count (0) did not change.
+
+5. **Full 200 days (4 Dec 2026)** with the chunked backfill, partly over days that already
+   existed (days 1-31 of finance, days 1-14 of CRM, April of HR were written twice):
+   `check_bronze_counts.py --start 2026-01-01 --end 2026-07-19` → `RESULT: ALL OK`, audit
+   **4,522 PASS / 400 WARN / 0 FAIL**. Partitions: 200 × `employees`, `timesheets`, `invoices`,
+   `expenses`, `crm_events`; 142 × `fx_rates` (weekdays); 16 × `employee_surveys` (2 waves).
+   Evidence: `docs/img/bronze_200d_backfill_all_ok.png`.
 
 Evidence: `docs/img/bronze_idempotency_rerun.png` (step 4). Every Silver job also has a unit test that
 runs it twice and compares the counts (`tests/test_silver_*.py`). Airflow retries are safe for
@@ -250,6 +276,8 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 | Ruff `W292 No newline at end of file` | pasting into an editor dropped the newline | `uv run ruff format <file>` |
 | `ps: command not found` in Airflow logs; `CRLF will be replaced by LF` | harmless messages | ignore |
 | Streamlit does not show code changes | the app caches modules | `docker compose restart reporting` |
+| Long Bronze backfill gets slower every day (≈ 5 min/day after ~100 days) | day-by-day mode: 3–9 Delta commits per day, each lists the growing `_delta_log` over the Windows bind mount; plus a huge Spark event log and INFO console output | chunked `--end-date` mode (one write per table and 31-day chunk, WARN log level) and `-e SPARK_EVENT_LOG_DIR=`; 200 days in ≈ 1.5 h instead of > 1 day |
+| Need to stop a long run | — | `Ctrl+C` (several times for `;`-chained commands). Committed days stay valid (atomic Delta commits); restart from the first unfinished chunk, overlapping days are simply rewritten |
 
 - **Clean Lakehouse Outputs (keep downloaded `./data/landing`):**
   ```bash
