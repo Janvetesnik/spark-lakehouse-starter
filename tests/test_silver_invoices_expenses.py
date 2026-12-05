@@ -300,6 +300,9 @@ def _comparable(df: DataFrame) -> list[str]:
 
 def test_chunked_range_matches_day_by_day_and_is_idempotent(spark, tmp_path: Path) -> None:
     days = [EARLIER, BATCH]  # INV10 / EXP6 arrive on both days: late duplicates inside a chunk
+    # The suite shares one local SparkSession: drop what earlier tests left cached, so this
+    # test does not run the driver out of memory on a small CI runner.
+    spark.catalog.clearCache()
     roots = {}
     for name in ("daily", "chunk"):
         lakehouse = tmp_path / name
@@ -310,6 +313,7 @@ def test_chunked_range_matches_day_by_day_and_is_idempotent(spark, tmp_path: Pat
         roots[name] = str(lakehouse)
 
     daily = {d: run(spark, d, lakehouse_root=roots["daily"], run_id=f"d-{d}") for d in days}
+    spark.catalog.clearCache()  # `run` keeps its per-day frames cached
     chunk = run_chunk(spark, days, lakehouse_root=roots["chunk"], run_id="c1")
     assert chunk == daily
     assert run_chunk(spark, days, lakehouse_root=roots["chunk"], run_id="c2") == daily
