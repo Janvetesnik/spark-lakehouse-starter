@@ -74,8 +74,14 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 docker compose restart reporting   # then http://localhost:8501 → HR tab
 ```
 The job needs `silver_survey_responses`, `silver_survey_answers` and `silver_employees_scd2`.
-In the DAG it belongs to `gold_marts` (after `dq_silver_gate`), and the table is added to
-`GOLD_GATE_TABLES` once the docs/DAG PR (#7) is merged.
+In the DAG it is the task `gold_marts.build_survey_comment_sentiment` (after `dq_silver_gate`)
+and `gold_survey_comment_sentiment` is in `GOLD_GATE_TABLES`, so `dq_gold_gate` is a real
+`dq/gate.py --layer gold` task. Before the first survey wave (no Silver survey tables yet) the job
+builds an empty mart with a PASS audit instead of failing
+(`test_run_on_lakehouse_without_survey_tables_builds_empty_mart`).
+
+Airflow evidence (4 Dec 2026): the full DAG run for 2026-01-14 incl. `build_survey_comment_sentiment`
+and the real `dq_gold_gate` is green: `docs/img/airflow_2026-01-14_gold_nlp_green.png`.
 
 ## 8. Limitations
 - English lexicon only; sarcasm and domain idioms are not detected.

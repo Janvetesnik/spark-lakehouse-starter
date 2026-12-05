@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import uuid
 
+from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -318,8 +319,50 @@ def attach_employee_attributes(scored: DataFrame, employees_scd2: DataFrame) -> 
 # ---------------------------------------------------------------------------
 # Job
 # ---------------------------------------------------------------------------
+# Minimal input schemas, used when a Silver table does not exist yet (e.g. a fresh lakehouse
+# before the first pulse wave): the job then builds an empty mart instead of failing, so the
+# daily DAG and the Gold gate also work on days without any survey data.
+EMPTY_INPUT_SCHEMAS: dict[str, T.StructType] = {
+    "silver_survey_answers": T.StructType(
+        [
+            T.StructField("survey_id", T.StringType()),
+            T.StructField("emp_id", T.StringType()),
+            T.StructField("question_id", T.StringType()),
+            T.StructField("dimension", T.StringType()),
+            T.StructField("survey_wave", T.IntegerType()),
+            T.StructField("submitted_date", T.DateType()),
+            T.StructField("written_answer", T.StringType()),
+            T.StructField("_batch_date", T.DateType()),
+        ]
+    ),
+    "silver_survey_responses": T.StructType(
+        [
+            T.StructField("survey_id", T.StringType()),
+            T.StructField("emp_id", T.StringType()),
+            T.StructField("survey_wave", T.IntegerType()),
+            T.StructField("submitted_date", T.DateType()),
+            T.StructField("overall_comment", T.StringType()),
+            T.StructField("_batch_date", T.DateType()),
+        ]
+    ),
+    "silver_employees_scd2": T.StructType(
+        [
+            T.StructField("emp_id", T.StringType()),
+            T.StructField("valid_from", T.DateType()),
+            T.StructField("valid_to", T.DateType()),
+            T.StructField("department", T.StringType()),
+            T.StructField("seniority_level", T.StringType()),
+            T.StructField("work_mode", T.StringType()),
+        ]
+    ),
+}
+
+
 def _read_silver(spark: SparkSession, root: str, table: str, batch_date: str) -> DataFrame:
-    df = spark.read.format("delta").load(join_path(root, "silver", table))
+    path = join_path(root, "silver", table)
+    if not DeltaTable.isDeltaTable(spark, path):
+        return spark.createDataFrame([], EMPTY_INPUT_SCHEMAS[table])
+    df = spark.read.format("delta").load(path)
     if "_batch_date" in df.columns and table != "silver_employees_scd2":
         df = df.filter(F.col("_batch_date") <= F.to_date(F.lit(batch_date)))
     return df

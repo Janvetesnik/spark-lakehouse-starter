@@ -153,3 +153,18 @@ def test_run_writes_mart_and_gold_audit_idempotently(spark, tmp_path: Path):
     assert statuses["reconciliation_no_silent_loss"] == "PASS"
     assert statuses["comment_without_department"] == "WARN"  # E2 has no SCD2 version
     assert "FAIL" not in statuses.values()
+
+
+def test_run_on_lakehouse_without_survey_tables_builds_empty_mart(spark, tmp_path: Path) -> None:
+    """Days before the first pulse wave (fresh lakehouse): empty mart + PASS audit, no failure."""
+    lakehouse = str(tmp_path / "lakehouse")
+    counts = run(spark, "2026-01-02", lakehouse_root=lakehouse, run_id="r0")
+    assert counts == {"comments": 0, "positive": 0, "neutral": 0, "negative": 0}
+
+    mart = spark.read.format("delta").load(
+        join_path(lakehouse, "gold", "gold_survey_comment_sentiment")
+    )
+    assert mart.count() == 0 and set(OUTPUT_COLUMNS) <= set(mart.columns)
+    audit = spark.read.format("delta").load(join_path(lakehouse, "dq", "dq_audit_results"))
+    statuses = {r["status"] for r in audit.filter("layer = 'gold'").collect()}
+    assert statuses == {"PASS"}

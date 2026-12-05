@@ -5,8 +5,9 @@ layer (all 10 datasets), the Bronze DQ gate, the Silver jobs `clients`,
 `employees_scd2`, `timesheets`, `fx_rates`, `crm_events` and `surveys`, and the
 Silver DQ gate. `invoices_expenses`, the Gold marts and the reporting refresh are
 `EmptyOperator` placeholders matching the dependency graph in
-`docs/STUDENT_ASSIGNMENT.md` (Section 4.4). The Gold gate becomes a real gate as
-soon as the first table is added to `GOLD_GATE_TABLES`.
+`docs/STUDENT_ASSIGNMENT.md` (Section 4.4). The first Gold task is the NLP bonus mart
+`gold_survey_comment_sentiment`, so `dq_gold_gate` is already a real gate; each further
+mart is added to `GOLD_GATE_TABLES` in the PR that builds it.
 """
 
 from __future__ import annotations
@@ -48,9 +49,9 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
 )
 
 # Gold tables whose audit records the `dq_gold_gate` requires. While empty, the gate is a
-# no-op placeholder (no Gold mart exists yet); add each mart here in the PR that builds it
+# no-op placeholder; add each mart here in the PR that builds it
 # (full list: `dq.gate.REQUIRED_TABLES["gold"]`).
-GOLD_GATE_TABLES: tuple[str, ...] = ()
+GOLD_GATE_TABLES: tuple[str, ...] = ("gold_survey_comment_sentiment",)
 
 SPARK_SUBMIT = 'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
 RUN_ARGS = '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
@@ -82,6 +83,14 @@ def _silver_task(job: str) -> BashOperator:
     return BashOperator(
         task_id=job,
         bash_command=SPARK_SUBMIT + f"/opt/workspace/spark_jobs/silver/{job}.py " + RUN_ARGS,
+    )
+
+
+def _gold_task(job: str) -> BashOperator:
+    """Gold mart task for `spark_jobs/gold/<job>.py` (rebuild as of `batch_date`)."""
+    return BashOperator(
+        task_id=job,
+        bash_command=SPARK_SUBMIT + f"/opt/workspace/spark_jobs/gold/{job}.py " + RUN_ARGS,
     )
 
 
@@ -179,6 +188,8 @@ with DAG(
         gold_employee_churn_features_todo = EmptyOperator(
             task_id="gold_employee_churn_features_todo"
         )
+        # NLP bonus (Role D): sentiment & topics of survey comments, rebuilt every day.
+        build_survey_comment_sentiment = _gold_task("build_survey_comment_sentiment")
 
     # Gold DQ gate: same mechanism as the Silver gate (fails on ERROR/FAIL or missing audit
     # rows of the tables in GOLD_GATE_TABLES); a placeholder until the first mart exists.
