@@ -56,6 +56,7 @@ REQUIRED_TABLES: dict[str, tuple[str, ...]] = {
     ),
     "gold": (
         "gold_project_profitability",
+        "gold_project_summary",
         "gold_department_finance",
         "gold_client_engagement",
         "gold_hr_enps_analytics",
