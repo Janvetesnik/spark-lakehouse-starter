@@ -160,7 +160,24 @@ docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master s
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
   /opt/workspace/scripts/check_silver_finance_counts.py
 ```
-The range is processed day by day (about 10-12 min per day on a 2-core laptop, days 1-14 about 2.5 h), so run it when the PC can stay on.
+A range (`--end-date`) runs in chunks of `--chunk-days` (default 31): every day is evaluated
+exactly as in the single-day run, but each table, its quarantine and the audit are written once
+per chunk. Measured on the 2-core laptop (5 Dec 2026): days 1-14 in 9 min 42 s (day by day:
+~2.5 h), all 200 days in ~70 min (day by day it would take 40+ h). A single day (Airflow) still
+uses the day-by-day code path. For the full 200 days:
+```bash
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/silver/transform_fx_rates.py --batch-date 2026-07-19
+docker compose exec -e SPARK_EVENT_LOG_DIR= spark-master spark-submit --master spark://spark-master:7077 \
+  --driver-memory 2g /opt/workspace/spark_jobs/silver/transform_invoices_expenses.py \
+  --batch-date 2026-01-01 --end-date 2026-07-19
+# SANITY 1.C totals (62,480 invoices, 101,491 expenses) -> "RESULT: ALL OK"
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  --conf spark.log.level=WARN /opt/workspace/scripts/check_silver_finance_counts.py \
+  --start 2026-01-01 --end 2026-07-19
+```
+Tip: `--conf spark.log.level=WARN` hides the INFO lines, so the result table of every check
+script fits on one screen.
 
 ### 3.2.1 Gold
 Gold marts are rebuilt from Silver (`_batch_date <= --batch-date`) and overwritten, so one call
@@ -307,6 +324,7 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 | `ps: command not found` in Airflow logs; `CRLF will be replaced by LF` | harmless messages | ignore |
 | Streamlit does not show code changes | the app caches modules | `docker compose restart reporting` |
 | Long Bronze backfill gets slower every day (≈ 5 min/day after ~100 days) | day-by-day mode: 3–9 Delta commits per day, each lists the growing `_delta_log` over the Windows bind mount; plus a huge Spark event log and INFO console output | chunked `--end-date` mode (one write per table and 31-day chunk, WARN log level) and `-e SPARK_EVENT_LOG_DIR=`; 200 days in ≈ 1.5 h instead of > 1 day |
+| Silver finance range run fails with `Not enough memory to build and broadcast the table` | cached frames of earlier chunks filled the driver memory (fixed in PR #13: the cache is cleared after every chunk) | restart from the first day of the failed chunk (written days are simply rewritten); add `--driver-memory 2g` for 200 days |
 | Need to stop a long run | — | `Ctrl+C` (several times for `;`-chained commands). Committed days stay valid (atomic Delta commits); restart from the first unfinished chunk, overlapping days are simply rewritten |
 
 - **Clean Lakehouse Outputs (keep downloaded `./data/landing`):**
