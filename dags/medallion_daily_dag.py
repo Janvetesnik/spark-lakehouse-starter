@@ -43,6 +43,9 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
     "silver_employees_scd2",
     "silver_timesheets",
     "silver_fx_rates_daily",
+    "silver_projects",
+    "silver_invoices",
+    "silver_expenses",
     "silver_crm_events",
     "silver_survey_responses",
     "silver_survey_answers",
@@ -154,15 +157,15 @@ with DAG(
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
         transform_timesheets = _silver_task("transform_timesheets")
-        # TODO (Role B): replace with _silver_task("transform_invoices_expenses").
-        transform_invoices_expenses_todo = EmptyOperator(task_id="transform_invoices_expenses_todo")
+        # Finance (Role B): silver_projects + invoices + expenses; reads silver_fx_rates_daily.
+        transform_invoices_expenses = _silver_task("transform_invoices_expenses")
         # CRM: broadcast join with silver_clients (skew strategy, docs/skew_evidence.md).
         transform_crm_events = _silver_task("transform_crm_events")
         # Surveys: responses + exploded answers; 0 rows on non-wave days is a valid result.
         transform_surveys = _silver_task("transform_surveys")
 
         transform_employees_scd2 >> transform_timesheets
-        transform_fx_rates >> transform_invoices_expenses_todo
+        transform_fx_rates >> transform_invoices_expenses
         transform_clients >> transform_crm_events
 
     # Silver DQ gate: fails on any ERROR/FAIL in `dq_audit_results` for `{{ ds }}` or when a
