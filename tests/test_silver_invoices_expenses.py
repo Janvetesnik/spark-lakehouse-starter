@@ -21,6 +21,7 @@ from spark_jobs.silver.transform_invoices_expenses import (
     build_silver_projects,
     rates_to_eur,
     run,
+    run_chunk,
 )
 
 D = date.fromisoformat
@@ -287,3 +288,63 @@ def test_run_writes_tables_audits_and_is_idempotent(spark, tmp_path: Path) -> No
         assert status[(table, "zero_null_amount_eur")] == "PASS"
     assert status[("silver_invoices", "fk_project_id_exists")] == "WARN"  # 1 orphan of 9
     assert audit.filter("status = 'FAIL'").count() == 0
+
+
+def _comparable(df: DataFrame) -> list[str]:
+    """Rows without load timestamps, order-independent (for table-to-table comparisons)."""
+    columns = sorted(
+        c for c in df.columns if c not in ("_ingested_at", "_silver_updated_at", "_quarantined_at")
+    )
+    return sorted(str(tuple(r)) for r in df.select(*columns).collect())
+
+
+def test_chunked_range_matches_day_by_day_and_is_idempotent(spark, tmp_path: Path) -> None:
+    days = [EARLIER, BATCH]  # INV10 / EXP6 arrive on both days: late duplicates inside a chunk
+    # The suite shares one local SparkSession: drop what earlier tests left cached, so this
+    # test does not run the driver out of memory on a small CI runner.
+    spark.catalog.clearCache()
+    roots = {}
+    for name in ("daily", "chunk"):
+        lakehouse = tmp_path / name
+        _save(_projects(spark), lakehouse, "bronze", "projects")
+        _save(_invoices(spark), lakehouse, "bronze", "invoices")
+        _save(_expenses(spark, BATCH), lakehouse, "bronze", "expenses")
+        _save(_fx(spark), lakehouse, "silver", "silver_fx_rates_daily")
+        roots[name] = str(lakehouse)
+
+    daily = {d: run(spark, d, lakehouse_root=roots["daily"], run_id=f"d-{d}") for d in days}
+    spark.catalog.clearCache()  # `run` keeps its per-day frames cached
+    chunk = run_chunk(spark, days, lakehouse_root=roots["chunk"], run_id="c1")
+    assert chunk == daily
+    assert run_chunk(spark, days, lakehouse_root=roots["chunk"], run_id="c2") == daily
+
+    def load(root: str, *parts: str) -> DataFrame:
+        return spark.read.format("delta").load(join_path(root, *parts))
+
+    for parts in (
+        ("silver", "silver_projects"),
+        ("silver", "silver_invoices"),
+        ("silver", "silver_expenses"),
+        ("silver_quarantine", "projects"),
+        ("silver_quarantine", "invoices"),
+        ("silver_quarantine", "expenses"),
+    ):
+        assert _comparable(load(roots["chunk"], *parts)) == _comparable(
+            load(roots["daily"], *parts)
+        ), parts
+
+    def audit(root: str) -> dict[tuple, tuple]:
+        rows = load(root, "dq", "dq_audit_results").filter("layer = 'silver'").collect()
+        return {
+            (r["batch_date"], r["table_name"], r["check_name"]): (
+                r["severity"],
+                r["status"],
+                r["failed_count"],
+                r["total_count"],
+            )
+            for r in rows
+        }
+
+    assert audit(roots["chunk"]) == audit(roots["daily"])
+    chunk_audit = load(roots["chunk"], "dq", "dq_audit_results")
+    assert {r["run_id"] for r in chunk_audit.collect()} == {"c2"}  # re-run replaced the rows
