@@ -662,6 +662,12 @@ def _first_delivery(
     )
 
 
+def _chunk_keys(first_delivery: DataFrame, bronze_chunk: DataFrame, key: str) -> DataFrame:
+    """Keep only the keys that occur in this chunk (the only ones a day can drop)."""
+    in_chunk = bronze_chunk.select(clean_str(key).alias(key)).filter(F.col(key).isNotNull())
+    return first_delivery.join(in_chunk.distinct(), key, "left_semi")
+
+
 def _keys_before(first_delivery: DataFrame, key: str, batch_date: str) -> DataFrame:
     """Keys delivered before `batch_date` (equals `_earlier_keys` for that day)."""
     return first_delivery.filter(F.col("_first_batch_date") < F.to_date(F.lit(batch_date))).select(
@@ -721,7 +727,6 @@ def run_chunk(
         return {"run_id": run_id, "batch_date": day, "layer": "silver", "table_name": table}
 
     results: list[DQCheckResult] = []
-    caches: list[DataFrame] = [fx_daily]
 
     # 1. silver_projects: the full load is the same for every day -> written once,
     #    audited for every day (the Silver gate of each day needs its audit rows).
@@ -735,7 +740,6 @@ def run_chunk(
         quarantine_path(root, "projects"),
     )
     stored_projects = spark.read.format("delta").load(silver_path(root, PROJECTS_TABLE)).cache()
-    caches.append(stored_projects)
     projects_quarantined = projects.quarantine.count()
     for day in days:
         results += projects_checks(
@@ -743,9 +747,10 @@ def run_chunk(
         )
 
     # 2. silver_invoices
-    first_inv = _first_delivery(spark, root, "invoices", "inv_id", days[-1]).cache()
     bronze_inv = _bronze_days(spark, root, "invoices", days).cache()
-    caches += [first_inv, bronze_inv]
+    first_inv = _chunk_keys(
+        _first_delivery(spark, root, "invoices", "inv_id", days[-1]), bronze_inv, "inv_id"
+    ).cache()
     inv_splits = {
         day: build_silver_invoices(
             _on_day(bronze_inv, day),
@@ -772,12 +777,12 @@ def run_chunk(
     )
     stored_inv = _stored_days(spark, silver_path(root, INVOICES_TABLE), days).cache()
     stored_inv_q = _stored_days(spark, quarantine_path(root, "invoices"), days).cache()
-    caches += [stored_inv, stored_inv_q]
 
     # 3. silver_expenses
-    first_exp = _first_delivery(spark, root, "expenses", "exp_id", days[-1]).cache()
     bronze_exp = _bronze_days(spark, root, "expenses", days).cache()
-    caches += [first_exp, bronze_exp]
+    first_exp = _chunk_keys(
+        _first_delivery(spark, root, "expenses", "exp_id", days[-1]), bronze_exp, "exp_id"
+    ).cache()
     exp_splits = {
         day: build_silver_expenses(
             _on_day(bronze_exp, day),
@@ -803,7 +808,6 @@ def run_chunk(
     )
     stored_exp = _stored_days(spark, silver_path(root, EXPENSES_TABLE), days).cache()
     stored_exp_q = _stored_days(spark, quarantine_path(root, "expenses"), days).cache()
-    caches += [stored_exp, stored_exp_q]
 
     # 4. DQ per day on what was stored, then ONE audit write for the whole chunk
     per_day: dict[str, dict[str, int]] = {}
@@ -837,8 +841,9 @@ def run_chunk(
         }
     write_audit_results(spark, results, audit_path)
 
-    for df in caches:
-        df.unpersist()
+    # Free every cached frame of this chunk (also the per-day ones inside
+    # build_silver_invoices/expenses); otherwise driver memory grows chunk after chunk.
+    spark.catalog.clearCache()
     enforce_dq_gate(results)
     return per_day
 
