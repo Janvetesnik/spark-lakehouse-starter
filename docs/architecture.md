@@ -249,7 +249,10 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
 | Silver | `silver_invoices`, `silver_expenses` | `non_empty_partition`, `not_null_<key>`, `unique_<key>`, `zero_null_amount_eur`, `reconciliation_no_silent_loss` | `ERROR` | mandatory daily partition, keys, every valid row converted to EUR, source = valid + quarantined + deduplicated | Fail task |
 | Silver | `silver_invoices` | `fk_project_id_exists` (orphans / source, max 2 %), `quarantine_ratio_le_8pct`, `duplicate_rate_inv_id` | `WARN` | orphan rate (days 1-14: 43 / 4,445 ≈ 0.97 %) | Log, continue |
 | Silver | `silver_expenses` | `quarantine_ratio_le_8pct`, `duplicate_rate_exp_id`, `accepted_values_category` | `WARN` | planted duplicates (~8.9 % on days 1-14) fire `duplicate_rate` on purpose | Log, continue |
-| Gold | 5 marts | *(Roles A/B/C/D: unique grain, not-null keys, eNPS ∈ [−100, 100], churn label ∈ {0,1})* | `ERROR` | — | Fail task + Gold gate |
+| Gold | `gold_department_finance` | `not_null_year_month`, `unique_department_category_year_month`, `reconciliation_no_silent_loss` | `ERROR` | grain unique; Σ `expense_count` = Silver expenses `<= batch_date` (no expense lost in the aggregation) | Fail task + Gold gate |
+| Gold | `gold_department_finance` | `not_null_department`, `not_null_category`, `department_without_headcount`, `range_billable_utilization_pct` (0–100) | `WARN` | expense department without active employees in the month; utilization outside 0–100 % (e.g. weekend work) | Log, continue |
+| Gold | `gold_survey_comment_sentiment` (NLP bonus) | `not_null_survey_id`, unique comment key, `range_sentiment_score` (−1..1), `accepted_values_sentiment_label`, `reconciliation_no_silent_loss` | `ERROR` | see `docs/nlp_comment_sentiment.md` | Fail task + Gold gate |
+| Gold | other marts | *(Roles A/B/C: unique grain, not-null keys, eNPS ∈ [−100, 100], churn label ∈ {0,1})* | `ERROR` | — | Fail task + Gold gate |
 | Gate | bronze / silver / gold | `audit_present` | `ERROR` | every required table of the layer has audit rows for the batch | Fail gate |
 
 **Quarantine routing (`silver_quarantine/timesheets`, `dq_reasons`):** `missing_project_id`,
@@ -270,6 +273,27 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
   soft checks log without blocking.
 - **5 % duplicate rate** in Bronze makes the planted duplicates visible as WARN (e.g.
   2026-01-14: timesheets 366 / 3,620 = 10.1 %, expenses 50 / 672 = 7.4 %).
+- **Gate self-test rows.** The audit keeps 8 `audit_present` FAIL rows (one per Silver table)
+  from the intentional negative test of the Silver gate on 26 Nov 2026 (gate run before the
+  Silver audits existed, see runbook). They prove that a missing audit blocks the layer; they
+  are not data errors and View 4 shows them under "failures by rule & table".
+
+### 6.4 Gold mart `gold_department_finance` (definitions)
+- **Grain** `(department, category, year_month)`; the month comes from `expense_date` and is cut
+  at the run's `batch_date` (`period_end = least(last day of month, batch_date)`).
+- **Expenses:** `total_expense_eur` = Σ `amount_eur`, `expense_count` = number of valid,
+  deduplicated `silver_expenses` rows.
+- **Headcount (point-in-time):** distinct employees with an SCD2 version in the department that is
+  active on at least one day of the month (`is_active`, `hire_date <= d < termination_date`). An
+  employee who changes department in the month counts in both.
+- **Billable hours:** valid `silver_timesheets` hours joined to the SCD2 version valid on
+  `work_date` (`work_date BETWEEN valid_from AND valid_to`), so hours follow the department the
+  employee belonged to on that day. Every valid timesheet has a `project_id`, so all valid hours
+  are billable.
+- **Utilization:** `available_hours = headcount × business days (Mon–Fri, holidays ignored) × 8`;
+  `billable_utilization_pct = billable_hours / available_hours × 100` (NULL if no available
+  hours). Headcount, hours and utilization are department-month values repeated on every
+  category row; they must not be summed across categories.
 
 ---
 
@@ -301,11 +325,12 @@ sense_landing_files
   (`AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD`). On 3 Dec 2026 the default 300 s
   killed two busy Bronze tasks; the retries recovered them automatically (see evidence).
 - **Gates grow with the code:** `SILVER_GATE_TABLES` and `GOLD_GATE_TABLES` list the tables the
-  gates require. `dq_gold_gate` becomes a real `dq/gate.py --layer gold` task as soon as the
-  first Gold table is added.
+  gates require. `dq_gold_gate` is a real `dq/gate.py --layer gold` task (since PR #10) for
+  `gold_department_finance` and `gold_survey_comment_sentiment`; every new mart adds its
+  `_gold_task("<job>")` and its table to `GOLD_GATE_TABLES`.
 - **Same user for Airflow and Spark (UID 185):** both write to the bind-mounted `./lakehouse`.
 
-### 7.2 Evidence (real data, 3 Dec 2026)
+### 7.2 Evidence (real data, 3–4 Dec 2026)
 | Evidence | File |
 | :--- | :--- |
 | Full DAG green for Friday 2026-01-02 (Bronze, Bronze gate, HR Silver, Silver gate) | `docs/img/airflow_2026-01-02_graph_green.png` |
@@ -314,6 +339,8 @@ sense_landing_files
 | Sensor log: "fx_rates: 2026-01-03 is a weekend day, no file expected" | `docs/img/airflow_weekend_sensor_log.png` |
 | Retry handling: `ingest_hr` try 1 killed (heartbeat), try 2 success | `docs/img/airflow_retry_ingest_hr.png` |
 | Full 200-day Bronze backfill (chunked): `RESULT: ALL OK`, 4,522 PASS / 400 WARN / 0 FAIL, 83 min | `docs/img/bronze_200d_backfill_all_ok.png` |
+| Full DAG green for 2026-01-14 including the first Gold task (NLP mart) and the real `dq_gold_gate` | `docs/img/airflow_2026-01-14_gold_nlp_green.png` |
+| Silver HR on 200 days: SCD2 as of 2026-07-19 = 1,200 employees / 1,399 versions, 113 terminated, timesheets reconciliation FAIL rows = 0, `check_silver_hr_counts.py` → `RESULT: ALL OK` | `docs/img/silver_hr_200d_all_ok.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
 
 ![DAG run 2026-01-05](img/airflow_2026-01-05_full_silver_green.png)
