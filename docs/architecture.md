@@ -392,9 +392,29 @@ sense_landing_files
 - **One module per view** in `reporting/views/` exposing `render()`, wired into the tabs of
   `reporting/app.py`. Metric logic is kept in pure pandas modules (e.g.
   `reporting/dq_metrics.py`) so it is unit-tested without Streamlit.
-- **Views read only Gold and DQ tables** (rubric): View 1 Finance & Profitability (Role B),
+- **Views read only Gold and DQ tables** (rubric): View 1 Finance & Profitability (Role B, done),
   View 2 HR, Attrition & eNPS (Role A), View 3 CRM Engagement (Role C), View 4 Pipeline & DQ
   Health (Role D, done).
+- **View 1 KPIs** (`reporting/views/finance.py`, logic in `reporting/finance_metrics.py`,
+  definitions also shown in the app; sources `gold_project_profitability`,
+  `gold_project_summary`, `gold_department_finance`):
+  - invoiced revenue, credit notes, net revenue, point-in-time labor cost, gross margin and
+    margin %, plus a monthly chart of all four amounts;
+  - top/bottom N projects by gross margin over the selected months;
+  - budget burn = labor cost so far ÷ budget: projects per band (< 25 % … > 100 %) and the
+    projects with the highest burn;
+  - department expenses by category and billable utilization per department;
+  - filters: month range, client, project status, department.
+  Percentages are recomputed from the filtered sums, never averaged over rows. Margin % is shown
+  only when net revenue > 0, because a loss with negative net revenue would otherwise show as
+  e.g. "+124 %". Headcount and hours repeat on every category row of
+  `gold_department_finance`, so they are counted once per department-month.
+  Evidence (batch 2026-01-14, days 1–14): net revenue EUR 25.26 M = `silver_invoices`, labor
+  EUR 4.38 M, margin 82.66 %, 1 project over budget, utilization 82–88 % in all 6 departments.
+
+![View 1 Finance & Profitability: KPIs and monthly chart](img/view1_finance_kpis.png)
+![View 1 Finance & Profitability: budget burn](img/view1_finance_budget_burn.png)
+![View 1 Finance & Profitability: department expenses and utilization](img/view1_finance_departments.png)
 - **View 4 KPIs** (definitions also shown in the app):
   - checks executed, PASS/WARN/FAIL, pass rate;
   - rows ingested per day = Σ `total_count` of Bronze `non_empty_partition`;
