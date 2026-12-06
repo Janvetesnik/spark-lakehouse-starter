@@ -55,6 +55,8 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
 # no-op placeholder; add each mart here in the PR that builds it
 # (full list: `dq.gate.REQUIRED_TABLES["gold"]`).
 GOLD_GATE_TABLES: tuple[str, ...] = (
+    "gold_project_profitability",
+    "gold_project_summary",
     "gold_department_finance",
     "gold_survey_comment_sentiment",
 )
@@ -187,7 +189,8 @@ with DAG(
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
-        gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
+        # Project revenue, point-in-time labour cost and margin + project summary (B4).
+        build_project_profitability = _gold_task("build_project_profitability")
         # Department expenses, point-in-time headcount and billable utilization (B5).
         build_department_finance = _gold_task("build_department_finance")
         gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")

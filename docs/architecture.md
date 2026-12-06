@@ -249,6 +249,9 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
 | Silver | `silver_invoices`, `silver_expenses` | `non_empty_partition`, `not_null_<key>`, `unique_<key>`, `zero_null_amount_eur`, `reconciliation_no_silent_loss` | `ERROR` | mandatory daily partition, keys, every valid row converted to EUR, source = valid + quarantined + deduplicated | Fail task |
 | Silver | `silver_invoices` | `fk_project_id_exists` (orphans / source, max 2 %), `quarantine_ratio_le_8pct`, `duplicate_rate_inv_id` | `WARN` | orphan rate (days 1-14: 43 / 4,445 ≈ 0.97 %) | Log, continue |
 | Silver | `silver_expenses` | `quarantine_ratio_le_8pct`, `duplicate_rate_exp_id`, `accepted_values_category` | `WARN` | planted duplicates (~8.9 % on days 1-14) fire `duplicate_rate` on purpose | Log, continue |
+| Gold | `gold_project_profitability` | `not_null_project_id`, `not_null_year_month`, `unique_project_id_year_month`, `reconciliation_no_silent_loss_invoices`, `reconciliation_no_silent_loss_timesheets` | `ERROR` | grain unique; every Silver invoice and timesheet `<= batch_date` lands in exactly one mart row | Fail task + Gold gate |
+| Gold | `gold_project_profitability` | `timesheets_without_point_in_time_rate`, `not_null_client_id` | `WARN` | timesheet hours with no SCD2 version on `work_date` (counted, but no labour cost); project without a client | Log, continue |
+| Gold | `gold_project_summary` | `not_null_project_id`, `unique_project_id`, `reconciliation_no_silent_loss_projects`, `reconciliation_no_silent_loss_timesheets` | `ERROR` | one row per project of `silver_projects`; totals match the monthly mart | Fail task + Gold gate |
 | Gold | `gold_department_finance` | `not_null_year_month`, `unique_department_category_year_month`, `reconciliation_no_silent_loss` | `ERROR` | grain unique; Σ `expense_count` = Silver expenses `<= batch_date` (no expense lost in the aggregation) | Fail task + Gold gate |
 | Gold | `gold_department_finance` | `not_null_department`, `not_null_category`, `department_without_headcount`, `range_billable_utilization_pct` (0–100) | `WARN` | expense department without active employees in the month; utilization outside 0–100 % (e.g. weekend work) | Log, continue |
 | Gold | `gold_survey_comment_sentiment` (NLP bonus) | `not_null_survey_id`, unique comment key, `range_sentiment_score` (−1..1), `accepted_values_sentiment_label`, `reconciliation_no_silent_loss` | `ERROR` | see `docs/nlp_comment_sentiment.md` | Fail task + Gold gate |
@@ -295,6 +298,24 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
   hours). Headcount, hours and utilization are department-month values repeated on every
   category row; they must not be summed across categories.
 
+### 6.5 Gold marts `gold_project_profitability` + `gold_project_summary` (definitions)
+KPI formulas exactly as `docs/SANITY_CHECKS.md` §2.2–2.3.
+- **Grain** `(project_id, year_month)`. Revenue goes to the month of `issued_date`, hours and cost
+  to the month of `work_date`; both are cut at the run's `batch_date`.
+- **Revenue:** `invoiced_revenue_eur` = Σ `amount_eur` of invoices, `credit_notes_eur` = Σ of
+  credit notes (negative), `net_revenue_eur` = their sum (= Σ `net_amount_eur` of valid,
+  non-orphan `silver_invoices`).
+- **Labour cost (point-in-time):** `labor_cost_eur` = Σ `hours × hourly_rate_eur`, with the rate
+  of the SCD2 version valid on `work_date` (`work_date BETWEEN valid_from AND valid_to`), so a
+  raise only affects hours worked after it. `billable_hours` = Σ valid timesheet hours.
+- **Margin:** `gross_margin_eur = net_revenue_eur − labor_cost_eur`;
+  `gross_margin_pct = gross_margin_eur / net_revenue_eur × 100`, NULL when `net_revenue_eur = 0`.
+- **Budget:** `budget_utilization_pct = labor_cost_eur / budget_eur × 100` (the month's labour in
+  the monthly mart, total labour so far in the summary), NULL when the budget is 0 or missing.
+- **`gold_project_summary`** (the "overall project summary view"): one row per project of
+  `silver_projects` (zeros when a project has no activity yet) with the same metrics over all
+  months, plus `first_month`, `last_month`, `active_months`.
+
 ---
 
 ## 7. Orchestration & Reporting Layer Design
@@ -326,7 +347,8 @@ sense_landing_files
   killed two busy Bronze tasks; the retries recovered them automatically (see evidence).
 - **Gates grow with the code:** `SILVER_GATE_TABLES` and `GOLD_GATE_TABLES` list the tables the
   gates require. `dq_gold_gate` is a real `dq/gate.py --layer gold` task (since PR #10) for
-  `gold_department_finance` and `gold_survey_comment_sentiment`; every new mart adds its
+  `gold_project_profitability`, `gold_project_summary`, `gold_department_finance` and
+  `gold_survey_comment_sentiment`; every new mart adds its
   `_gold_task("<job>")` and its table to `GOLD_GATE_TABLES`.
 - **Range backfills are chunked, single days are not:** Bronze (`--end-date`, PR #9) and Silver
   finance (PR #13) process a date range in 31-day chunks with one Delta write per table and
@@ -339,7 +361,7 @@ sense_landing_files
   unchanged single-day path.
 - **Same user for Airflow and Spark (UID 185):** both write to the bind-mounted `./lakehouse`.
 
-### 7.2 Evidence (real data, 3–5 Dec 2026)
+### 7.2 Evidence (real data, 3–6 Dec 2026)
 | Evidence | File |
 | :--- | :--- |
 | Full DAG green for Friday 2026-01-02 (Bronze, Bronze gate, HR Silver, Silver gate) | `docs/img/airflow_2026-01-02_graph_green.png` |
@@ -352,11 +374,15 @@ sense_landing_files
 | Silver finance on 200 days (chunked, ~70 min): 62,480 invoices = 61,832 valid + 648 orphans in quarantine; 101,491 expenses = 92,264 valid + 9,227 duplicates removed; 0 NULL `amount_eur`, 0 unparseable dates; net invoiced revenue EUR 354,424,355.10; `check_silver_finance_counts.py --start 2026-01-01 --end 2026-07-19` → `RESULT: ALL OK` | `docs/img/silver_finance_200d_all_ok.png` |
 | `gold_department_finance` on 200 days (batch 2026-07-19): 294 rows = 6 departments × 7 categories × 7 months, Σ `expense_count` = 92,264 = `silver_expenses`; Gold gate 7 PASS / 0 WARN / 0 FAIL (every department has headcount, utilization within 0–100 %) | console output (5 Dec 2026) |
 | Silver HR on 200 days: SCD2 as of 2026-07-19 = 1,200 employees / 1,399 versions, 113 terminated, timesheets reconciliation FAIL rows = 0, `check_silver_hr_counts.py` → `RESULT: ALL OK` | `docs/img/silver_hr_200d_all_ok.png` |
+| Full DAG green for 2026-07-19 (last dev day): all 26 tasks incl. Silver finance, `build_department_finance`, `build_survey_comment_sentiment` and the three gates; 1 h 44 min (Bronze ≈ 35, Silver ≈ 60, Gold + gates ≈ 8 min) | `docs/img/airflow_2026-07-19_full_finance_gold_green.png` |
+| Full-pipeline idempotency: Airflow re-run (Clear) of 2026-07-19, `check_idempotency.py compare` → `RESULT: ALL OK`: 31 Delta tables identical (rows + content hash), DQ statuses identical, audit 9,238 → 9,238 rows | `docs/img/idempotency_2026-07-19_all_ok.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
 
 ![DAG run 2026-01-05](img/airflow_2026-01-05_full_silver_green.png)
 ![DAG run 2026-01-02](img/airflow_2026-01-02_graph_green.png)
 ![Retry of ingest_hr](img/airflow_retry_ingest_hr.png)
+![DAG run 2026-07-19](img/airflow_2026-07-19_full_finance_gold_green.png)
+![Idempotency re-run 2026-07-19](img/idempotency_2026-07-19_all_ok.png)
 
 ### 7.3 Reporting layer (`reporting/`)
 - **Streamlit + DuckDB `delta_scan`** (`reporting/db.py`): DuckDB reads the Delta tables directly
@@ -366,9 +392,29 @@ sense_landing_files
 - **One module per view** in `reporting/views/` exposing `render()`, wired into the tabs of
   `reporting/app.py`. Metric logic is kept in pure pandas modules (e.g.
   `reporting/dq_metrics.py`) so it is unit-tested without Streamlit.
-- **Views read only Gold and DQ tables** (rubric): View 1 Finance & Profitability (Role B),
+- **Views read only Gold and DQ tables** (rubric): View 1 Finance & Profitability (Role B, done),
   View 2 HR, Attrition & eNPS (Role A), View 3 CRM Engagement (Role C), View 4 Pipeline & DQ
   Health (Role D, done).
+- **View 1 KPIs** (`reporting/views/finance.py`, logic in `reporting/finance_metrics.py`,
+  definitions also shown in the app; sources `gold_project_profitability`,
+  `gold_project_summary`, `gold_department_finance`):
+  - invoiced revenue, credit notes, net revenue, point-in-time labor cost, gross margin and
+    margin %, plus a monthly chart of all four amounts;
+  - top/bottom N projects by gross margin over the selected months;
+  - budget burn = labor cost so far ÷ budget: projects per band (< 25 % … > 100 %) and the
+    projects with the highest burn;
+  - department expenses by category and billable utilization per department;
+  - filters: month range, client, project status, department.
+  Percentages are recomputed from the filtered sums, never averaged over rows. Margin % is shown
+  only when net revenue > 0, because a loss with negative net revenue would otherwise show as
+  e.g. "+124 %". Headcount and hours repeat on every category row of
+  `gold_department_finance`, so they are counted once per department-month.
+  Evidence (batch 2026-01-14, days 1–14): net revenue EUR 25.26 M = `silver_invoices`, labor
+  EUR 4.38 M, margin 82.66 %, 1 project over budget, utilization 82–88 % in all 6 departments.
+
+![View 1 Finance & Profitability: KPIs and monthly chart](img/view1_finance_kpis.png)
+![View 1 Finance & Profitability: budget burn](img/view1_finance_budget_burn.png)
+![View 1 Finance & Profitability: department expenses and utilization](img/view1_finance_departments.png)
 - **View 4 KPIs** (definitions also shown in the app):
   - checks executed, PASS/WARN/FAIL, pass rate;
   - rows ingested per day = Σ `total_count` of Bronze `non_empty_partition`;

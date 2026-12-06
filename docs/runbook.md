@@ -230,18 +230,28 @@ uv run ruff format --check .
    ```
 4. **Pause the DAG** again when you are done.
 
-**Measured durations (2-core laptop, 3 Dec 2026):** one full DAG run (5 Bronze jobs, Bronze
-gate, 3 Silver jobs, Silver gate) ≈ 25–55 min per logical day. Each task is a separate Spark
-application, and at most 2 run at once. For large ranges (14 or 200 days) use the chunked
-`--end-date` CLI of §3.1 (all 200 days of Bronze in about 1.5 h). Use Airflow runs for single
-days, re-runs and the holdout.
+**Measured durations (2-core laptop):**
+- 3 Dec 2026, 5 Bronze jobs + Bronze gate + 3 Silver jobs + Silver gate: 25–55 min per logical day.
+- 5 Dec 2026, the full DAG for 2026-07-19 (26 tasks: all Bronze and Silver jobs incl. finance,
+  `build_department_finance`, `build_survey_comment_sentiment`, all three gates, reporting refresh):
+  **1 h 44 min** (19:15–20:59 UTC). Gantt: Bronze ≈ 35 min (`ingest_finance` 15, `ingest_crm_surveys`
+  13, `ingest_hr` 11), Silver ≈ 60 min (`transform_invoices_expenses` 14, `transform_surveys` 13),
+  Gold + gates ≈ 8 min.
+
+Each task is a separate Spark application and at most 2 run at once, so most of the time is
+JVM/Spark start-up and Delta commits on the Windows bind mount, not data volume. Consequence:
+**one DAG run per day does not scale to long ranges** (70 holdout days × ~1.7 h ≈ 120 h). Use
+Airflow runs for single days and re-runs, and the chunked range CLIs for ranges (§3.1 Bronze, all
+200 days in about 1.5 h; §3.2 Silver finance, 200 days in about 70 min).
 
 ### 4.1 Holdout procedure (70 days, 2026-07-20 – 2026-09-27)
 1. Put the new daily partitions into `./data/landing/<dataset>/date=YYYY-MM-DD/`. The holdout has
    70 daily partitions of `employees`, `timesheets`, `invoices`, `expenses`, `crm_events`,
    50 weekday partitions of `fx_rates` and **0** of `employee_surveys`.
-2. Either run the DAG per day (`airflow dags backfill ... -s 2026-07-20 -e 2026-09-27`) or run the
-   Bronze CLI with `--batch-date 2026-07-20 --end-date 2026-09-27`, then the Silver/Gold jobs.
+2. Run the range with the chunked CLIs (Bronze `--batch-date 2026-07-20 --end-date 2026-09-27`,
+   then the Silver jobs with the same range, then every Gold job once with
+   `--batch-date 2026-09-27`). `airflow dags backfill ... -s 2026-07-20 -e 2026-09-27` gives the
+   same result, but at ~1.7 h per day it is only practical for a few days (§4).
 3. Weekend days pass without FX files. Days without surveys pass with 0 rows. Re-running any
    day replaces only that day (§5).
 
@@ -281,14 +291,32 @@ runs it twice and compares the counts (`tests/test_silver_*.py`). Airflow retrie
 the same reason: on 3 Dec, `ingest_hr` was killed and re-executed for 2026-01-03 without
 duplicating rows.
 
-**Procedure for any layer:**
+**Full pipeline re-run, all layers (5–6 Dec 2026, `scripts/check_idempotency.py`, PR #15):**
+1. Airflow run 2026-07-19 finished green (all 26 tasks).
+2. `check_idempotency.py snapshot --label before`: row count and an order-independent content hash
+   (sum of `xxhash64` per row, per-run columns `run_id` / `_..._at` excluded) of every Delta table
+   under `bronze/`, `silver/`, `silver_quarantine/`, `gold/` (31 tables), plus the latest status
+   of every DQ check `(layer, table, batch_date, check)`.
+3. Airflow: **Clear** of the whole DAG run 2026-07-19 → all 26 tasks ran again overnight.
+4. `snapshot --label after`, then `compare --before before --after after` →
+   **`RESULT: ALL OK (31 tables identical, audit statuses identical)`**: identical rows and
+   content in all 31 tables, identical DQ statuses (bronze 4,534 PASS / 400 WARN; silver
+   4,053 PASS / 219 WARN / 6 FAIL; gold 26 PASS), and `dq_audit_results` did not grow either
+   (9,238 → 9,238 rows), because the audit replaces `(batch_date, layer, table_name)`.
+   Evidence: `docs/img/idempotency_2026-07-19_all_ok.png`.
+
+**Procedure for any layer or date range:**
 ```bash
-# 1. run the job(s) for a day, e.g. 2026-01-05, then record counts
-docker compose exec spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/scripts/check_bronze_counts.py
-docker compose exec spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/scripts/check_silver_hr_counts.py
-# 2. run exactly the same job(s) for the same day again
-# 3. run the count scripts again: every number must be identical; View 4 (Streamlit) shows the same audit totals
+# 1. snapshot (optionally only a _batch_date range: --start 2026-01-01 --end 2026-01-14)
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 --driver-memory 2g --conf spark.log.level=WARN /opt/workspace/scripts/check_idempotency.py snapshot --label before
+# 2. run exactly the same job(s) / DAG run(s) for the same day(s) again (Airflow: Clear the run)
+# 3. snapshot again and compare; exit code 1 and "RESULT: DIFF" if anything changed
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 --driver-memory 2g --conf spark.log.level=WARN /opt/workspace/scripts/check_idempotency.py snapshot --label after
+docker compose exec spark-master spark-submit /opt/workspace/scripts/check_idempotency.py compare --before before --after after
 ```
+Snapshots are written to `lakehouse/_idempotency/<label>.json` (not in git). The layer count
+scripts (`check_bronze_counts.py`, `check_silver_hr_counts.py`, `check_silver_finance_counts.py`)
+remain the checks against the documented SANITY numbers.
 
 ---
 
