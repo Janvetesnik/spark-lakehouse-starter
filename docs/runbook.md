@@ -124,13 +124,16 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/spark_jobs/silver/transform_surveys.py --batch-date 2026-01-14
 ```
 - `transform_fx_rates` rebuilds the whole table up to `--batch-date` (days 1-14: 84 rows, 0 NULL).
-- `transform_crm_events` and `transform_surveys` process one day per call. Loop over the days or use Airflow (§4).
+- `transform_crm_events` and `transform_surveys` process one day per call (Airflow). For a range use
+  `scripts/backfill_silver_days.py` (below, "Range backfill of timesheets, CRM events and surveys").
 - `transform_crm_events --skew-strategy baseline` runs the skewed join for the comparison in `docs/skew_evidence.md`.
 
 #### HR Silver jobs (`silver_employees_scd2`, `silver_timesheets`)
 Bronze `employees` and `timesheets` must exist for the range. Always run the SCD2 job
 first (timesheets read the current termination dates from it). `--end-date` processes
-every day of an inclusive range in one Spark session, with the same result as one run per day.
+an inclusive range in one Spark session; `transform_timesheets` runs it in 31-day chunks (one
+Delta write per table and chunk, every day evaluated exactly as in the single-day run, unit-tested
+to give the same tables and audit). Measured: days 1-14 in 8 min (day by day ~6 min per day).
 
 ```bash
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
@@ -178,6 +181,24 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 ```
 Tip: `--conf spark.log.level=WARN` hides the INFO lines, so the result table of every check
 script fits on one screen.
+
+#### Range backfill of timesheets, CRM events and surveys (`scripts/backfill_silver_days.py`)
+On the 2-core laptop every single-day call costs ~4 min of Delta overhead regardless of the data
+size (CRM ~3,000 rows/day and surveys with 0 rows both ~4 min). The script runs the three jobs
+over a range in one Spark session: timesheets and CRM events in 31-day chunks (`run_chunk`,
+`transform_crm_events_chunk`, unit-tested to equal the day-by-day run), surveys only on days that
+have a Bronze survey partition. `silver_employees_scd2` (up to `--end`) and `silver_clients` must
+exist. Idempotent; after a gate failure fix the cause and resume with `--start <that day>`.
+```bash
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 --driver-memory 2g \
+  --conf spark.log.level=WARN /opt/workspace/scripts/backfill_silver_days.py \
+  --start 2026-01-01 --end 2026-07-19            # optional: --jobs timesheets,crm_events,surveys
+# every daily table must be "complete" (surveys: 16 pulse days)
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 --driver-memory 2g \
+  --conf spark.log.level=WARN /opt/workspace/scripts/check_coverage.py --start 2026-01-01 --end 2026-07-19
+```
+Measured (6 Dec 2026, all 200 days): **167 min** in total, of which timesheets + CRM events
+≈ 88 min (day by day ≈ 30 h) and surveys 79.5 min (16 days × ~5 min).
 
 ### 3.2.1 Gold
 Gold marts are rebuilt from Silver (`_batch_date <= --batch-date`) and overwritten, so one call
@@ -248,12 +269,27 @@ Airflow runs for single days and re-runs, and the chunked range CLIs for ranges 
 1. Put the new daily partitions into `./data/landing/<dataset>/date=YYYY-MM-DD/`. The holdout has
    70 daily partitions of `employees`, `timesheets`, `invoices`, `expenses`, `crm_events`,
    50 weekday partitions of `fx_rates` and **0** of `employee_surveys`.
-2. Run the range with the chunked CLIs (Bronze `--batch-date 2026-07-20 --end-date 2026-09-27`,
-   then the Silver jobs with the same range, then every Gold job once with
-   `--batch-date 2026-09-27`). `airflow dags backfill ... -s 2026-07-20 -e 2026-09-27` gives the
-   same result, but at ~1.7 h per day it is only practical for a few days (§4).
-3. Weekend days pass without FX files. Days without surveys pass with 0 rows. Re-running any
-   day replaces only that day (§5).
+2. Run the range with the range CLIs, in this order (`S`/`E` = 2026-07-20 / 2026-09-27; every
+   command is `docker compose exec spark-master spark-submit --master spark://spark-master:7077
+   --driver-memory 2g --conf spark.log.level=WARN /opt/workspace/<script> <args>`):
+
+   | # | Script | Arguments |
+   |---|---|---|
+   | 1 | `spark_jobs/bronze/ingest_clients.py`, `ingest_reference.py` (§3.1) | `--batch-date E` |
+   | 1b | `spark_jobs/bronze/ingest_hr.py`, `ingest_finance.py`, `ingest_crm_surveys.py` | `--batch-date S --end-date E` |
+   | 2 | `spark_jobs/silver/transform_clients.py`, `transform_fx_rates.py` | `--batch-date E` |
+   | 3 | `spark_jobs/silver/transform_employees_scd2.py` | `--batch-date S --end-date E` |
+   | 4 | `spark_jobs/silver/transform_invoices_expenses.py` | `--batch-date S --end-date E` |
+   | 5 | `scripts/backfill_silver_days.py` | `--start S --end E` (surveys: 0 days) |
+   | 6 | `spark_jobs/gold/build_department_finance.py`, `build_project_profitability.py`, `build_survey_comment_sentiment.py` (+ the A/C marts) | `--batch-date E` |
+   | 7 | `dq/gate.py` | `--layer gold --batch-date E --tables ...` |
+   | 8 | `scripts/check_coverage.py` | `--start S --end E` |
+
+   Estimate from the 200-day runs: about 3 h. `airflow dags backfill ... -s 2026-07-20 -e
+   2026-09-27` gives the same result, but at ~1.7 h per day it is only practical for a few days
+   (§4); use Airflow for single-day re-runs afterwards.
+3. Weekend days pass without FX files. Re-running any day or range replaces only that day or
+   range (§5).
 
 ---
 
