@@ -162,3 +162,34 @@ def test_unknown_skew_strategy_is_rejected(spark, tmp_path: Path) -> None:
     lakehouse = _setup(spark, tmp_path, EVENTS)
     with pytest.raises(ValueError, match="skew strategy"):
         transform_crm_events(spark, BATCH, lakehouse, "t", skew_strategy="magic")
+
+
+def test_chunked_range_matches_day_by_day(spark, tmp_path: Path) -> None:
+    """`transform_crm_events_chunk` (range backfill) == the single-day job run day by day."""
+    from spark_jobs.silver.transform_crm_events import transform_crm_events_chunk
+
+    day2 = "2026-01-06"
+    events = (
+        EVENTS
+        + [  # same events delivered again on day 2 with new ids (E1 dup included)
+            (f"{e[0]}_d2", *e[1:6], day2, e[7]) for e in EVENTS
+        ]
+    )
+    roots = {name: _setup(spark, tmp_path / name, events) for name in ("daily", "chunk")}
+    days = [BATCH, day2]
+
+    daily = {d: transform_crm_events(spark, d, roots["daily"], "r") for d in days}
+    chunk = transform_crm_events_chunk(spark, days, roots["chunk"], "r")
+    assert chunk == daily
+    assert transform_crm_events_chunk(spark, days, roots["chunk"], "r") == daily  # idempotent
+
+    def rows(lakehouse: str, *parts: str, drop: str) -> list[tuple]:
+        df = spark.read.format("delta").load(join_path(lakehouse, *parts)).drop(drop)
+        return sorted(tuple(str(v) for v in r) for r in df.collect())
+
+    for parts, drop in (
+        (("silver", "silver_crm_events"), "_silver_updated_at"),
+        (("silver_quarantine", "crm_events"), "_quarantined_at"),
+        (("dq", "dq_audit_results"), "checked_at"),
+    ):
+        assert rows(roots["chunk"], *parts, drop=drop) == rows(roots["daily"], *parts, drop=drop)

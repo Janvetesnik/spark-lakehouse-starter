@@ -24,6 +24,8 @@ Processing of one `batch_date` D (documented in `docs/architecture.md`, Sections
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+from functools import reduce
 
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession, Window
@@ -41,7 +43,7 @@ from dq.checks import (
     check_unique_key,
 )
 from dq.framework import DQCheckResult, check_not_null, enforce_dq_gate, write_audit_results
-from spark_jobs.bronze.common import audit_path_for, validate_batch_date
+from spark_jobs.bronze.common import audit_path_for, validate_batch_date, write_daily_partitions
 from spark_jobs.common.spark_session import get_lakehouse_root
 from spark_jobs.silver.common import (
     bronze_path,
@@ -52,7 +54,7 @@ from spark_jobs.silver.common import (
     parse_silver_args,
     quarantine_path,
     read_bronze_partition,
-    run_silver_cli,
+    run_silver_cli_chunked,
     silver_path,
     use_corrected_time_parser,
     write_daily_partition,
@@ -195,6 +197,61 @@ def split_timesheets(
     )
 
 
+def _day_checks(
+    spark: SparkSession,
+    root: str,
+    bronze_batch: DataFrame,
+    stored: DataFrame,
+    split: TimesheetSplit,
+    employees: DataFrame,
+    valid_count: int,
+    quarantined_count: int,
+    ctx: dict[str, str],
+) -> list[DQCheckResult]:
+    """DQ checks of one `batch_date` (same list for the single-day and the chunked path)."""
+    results: list[DQCheckResult] = [
+        # hard
+        check_non_empty_partition(bronze_batch, **ctx),
+        check_expected_schema(stored, TIMESHEETS_SCHEMA, **ctx),
+        check_not_null(stored, "ts_id", **ctx),
+        check_not_null(stored, "emp_id", **ctx),
+        check_not_null(stored, "work_date", **ctx),
+        check_unique_key(stored, ["ts_id"], **ctx),
+        check_row_condition(
+            stored,
+            f"hours <= 0 OR hours > {MAX_HOURS} OR project_id IS NULL",
+            check_name="valid_rows_pass_quarantine_rules",
+            severity="ERROR",
+            **ctx,
+        ),
+        check_reconciliation(
+            split.source_count, valid_count, quarantined_count, split.deduplicated, **ctx
+        ),
+        # soft
+        check_quarantine_ratio(valid_count, quarantined_count, **ctx),
+        check_duplicate_rate(type_timesheets(bronze_batch), ["ts_id"], **ctx),
+        check_row_condition(
+            split.evaluated,
+            "work_date >= termination_date",
+            check_name="zombie_timesheets",
+            **ctx,
+        ),
+        check_referential_integrity(stored, current_terminations(employees), "emp_id", **ctx),
+    ]
+    projects_path = bronze_path(root, "projects")
+    if DeltaTable.isDeltaTable(spark, projects_path):
+        projects = spark.read.format("delta").load(projects_path)
+        results.append(
+            check_referential_integrity(
+                stored,
+                projects.select(clean_str("project_id").alias("project_id")),
+                "project_id",
+                **ctx,
+            )
+        )
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Job
 # ---------------------------------------------------------------------------
@@ -248,46 +305,9 @@ def run(
     )
 
     ctx = {"run_id": run_id, "batch_date": batch_date, "layer": "silver", "table_name": TABLE_NAME}
-    results: list[DQCheckResult] = [
-        # hard
-        check_non_empty_partition(bronze_batch, **ctx),
-        check_expected_schema(stored, TIMESHEETS_SCHEMA, **ctx),
-        check_not_null(stored, "ts_id", **ctx),
-        check_not_null(stored, "emp_id", **ctx),
-        check_not_null(stored, "work_date", **ctx),
-        check_unique_key(stored, ["ts_id"], **ctx),
-        check_row_condition(
-            stored,
-            f"hours <= 0 OR hours > {MAX_HOURS} OR project_id IS NULL",
-            check_name="valid_rows_pass_quarantine_rules",
-            severity="ERROR",
-            **ctx,
-        ),
-        check_reconciliation(
-            split.source_count, valid_count, quarantined_count, split.deduplicated, **ctx
-        ),
-        # soft
-        check_quarantine_ratio(valid_count, quarantined_count, **ctx),
-        check_duplicate_rate(type_timesheets(bronze_batch), ["ts_id"], **ctx),
-        check_row_condition(
-            split.evaluated,
-            "work_date >= termination_date",
-            check_name="zombie_timesheets",
-            **ctx,
-        ),
-        check_referential_integrity(stored, current_terminations(employees), "emp_id", **ctx),
-    ]
-    projects_path = bronze_path(root, "projects")
-    if DeltaTable.isDeltaTable(spark, projects_path):
-        projects = spark.read.format("delta").load(projects_path)
-        results.append(
-            check_referential_integrity(
-                stored,
-                projects.select(clean_str("project_id").alias("project_id")),
-                "project_id",
-                **ctx,
-            )
-        )
+    results = _day_checks(
+        spark, root, bronze_batch, stored, split, employees, valid_count, quarantined_count, ctx
+    )
     write_audit_results(spark, results, audit_path_for(root))
 
     counts = {
@@ -302,9 +322,121 @@ def run(
     return counts
 
 
+def run_chunk(
+    spark: SparkSession,
+    days: list[str],
+    lakehouse_root: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, dict[str, int]]:
+    """Process consecutive `days` with one Delta write per table and one audit write.
+
+    Every day is evaluated exactly as `run` does (same split, same late-duplicate rule, same
+    checks on the stored partition), so the tables and the audit are identical to running the
+    days one by one; only the number of Delta commits changes (range backfills, not Airflow).
+    Late duplicates: for day D a `ts_id` is "already delivered" when its FIRST Bronze delivery
+    is before D, which is the same as "it exists in a Bronze partition < D".
+    """
+    days = [validate_batch_date(d) for d in days]
+    root = get_lakehouse_root(lakehouse_root)
+    use_corrected_time_parser(spark)
+
+    employees_path = silver_path(root, EMPLOYEES_TABLE)
+    if not DeltaTable.isDeltaTable(spark, employees_path):
+        raise RuntimeError(
+            f"{employees_path} does not exist: run transform_employees_scd2 up to {days[-1]} first."
+        )
+    employees = spark.read.format("delta").load(employees_path).cache()
+    terminations = current_terminations(employees).cache()
+
+    day_values = [date.fromisoformat(d) for d in days]
+    bronze_all = spark.read.format("delta").load(bronze_path(root, "timesheets"))
+    bronze_chunk = bronze_all.filter(F.col("_batch_date").isin(day_values)).cache()
+    chunk_keys = bronze_chunk.select(clean_str("ts_id").alias("ts_id")).filter(
+        F.col("ts_id").isNotNull()
+    )
+    first_delivery = (
+        bronze_all.select(clean_str("ts_id").alias("ts_id"), "_batch_date")
+        .filter(F.col("ts_id").isNotNull())
+        .join(chunk_keys.distinct(), "ts_id", "left_semi")
+        .groupBy("ts_id")
+        .agg(F.min("_batch_date").alias("_first_batch_date"))
+        .cache()
+    )
+
+    splits: dict[str, TimesheetSplit] = {}
+    bronze_days: dict[str, DataFrame] = {}
+    for day in days:
+        day_lit = F.to_date(F.lit(day))
+        bronze_days[day] = bronze_chunk.filter(F.col("_batch_date") == day_lit)
+        earlier = first_delivery.filter(F.col("_first_batch_date") < day_lit).select("ts_id")
+        splits[day] = split_timesheets(bronze_days[day], terminations, earlier)
+
+    def union(frames: list[DataFrame]) -> DataFrame:
+        return reduce(lambda a, b: a.unionByName(b), frames)
+
+    valid_df = union([splits[d].valid for d in days]).withColumn(
+        "_silver_updated_at", F.current_timestamp()
+    )
+    quarantine_df = union([splits[d].quarantine for d in days]).withColumn(
+        "_quarantined_at", F.current_timestamp()
+    )
+    write_daily_partitions(valid_df, silver_path(root, TABLE_NAME), days)
+    write_daily_partitions(quarantine_df, quarantine_path(root, QUARANTINE_DATASET), days)
+
+    stored_all = (
+        spark.read.format("delta")
+        .load(silver_path(root, TABLE_NAME))
+        .filter(F.col("_batch_date").isin(day_values))
+        .cache()
+    )
+    quarantine_all = (
+        spark.read.format("delta")
+        .load(quarantine_path(root, QUARANTINE_DATASET))
+        .filter(F.col("_batch_date").isin(day_values))
+        .cache()
+    )
+
+    results: list[DQCheckResult] = []
+    per_day: dict[str, dict[str, int]] = {}
+    for day in days:
+        day_lit = F.to_date(F.lit(day))
+        split = splits[day]
+        stored = stored_all.filter(F.col("_batch_date") == day_lit)
+        valid_count = stored.count()
+        quarantined_count = quarantine_all.filter(F.col("_batch_date") == day_lit).count()
+        ctx = {
+            "run_id": run_id or default_run_id(day),
+            "batch_date": day,
+            "layer": "silver",
+            "table_name": TABLE_NAME,
+        }
+        results += _day_checks(
+            spark,
+            root,
+            bronze_days[day],
+            stored,
+            split,
+            employees,
+            valid_count,
+            quarantined_count,
+            ctx,
+        )
+        per_day[day] = {
+            "source": split.source_count,
+            "valid": valid_count,
+            "quarantined": quarantined_count,
+            "dedup_in_batch": split.in_batch_duplicates,
+            "dedup_late": split.late_duplicates,
+        }
+    write_audit_results(spark, results, audit_path_for(root))
+    spark.catalog.clearCache()
+    enforce_dq_gate(results)
+    return per_day
+
+
 def main() -> None:
     args = parse_silver_args("Transform bronze/timesheets into silver_timesheets.")
-    run_silver_cli("silver-transform-timesheets", run, args, label=TABLE_NAME)
+    run_silver_cli_chunked("silver-transform-timesheets", run, run_chunk, args, label=TABLE_NAME)
 
 
 if __name__ == "__main__":
