@@ -15,7 +15,7 @@ from reporting.db import (
     get_table_row_count,
     table_exists,
 )
-from reporting.views import comment_insights, dq_health
+from reporting.views import comment_insights, dq_health, finance
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
@@ -30,6 +30,7 @@ EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("Silver", "silver/silver_survey_responses", "Deduplicated eNPS survey responses"),
     ("Silver", "silver/silver_survey_answers", "Exploded survey answers"),
     ("Gold", "gold/gold_project_profitability", "Project revenue, labor cost & margin"),
+    ("Gold", "gold/gold_project_summary", "Project totals & budget burn"),
     ("Gold", "gold/gold_department_finance", "Department expenses & utilization"),
     ("Gold", "gold/gold_client_engagement", "CRM events, API latency & ARR delta"),
     ("Gold", "gold/gold_hr_enps_analytics", "eNPS, Q02-Q10 drivers & attrition"),
@@ -104,16 +105,7 @@ def main() -> None:
         render_overview_tab()
 
     with tab_finance:
-        st.subheader("Finance & Project Profitability (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_project_profitability` "
-            "and `gold/gold_department_finance`.\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Net revenue vs. credit notes (EUR)\n"
-            "- Point-in-time labor cost (EUR)\n"
-            "- Top/bottom gross margin projects & budget utilization\n"
-            "- Departmental expense breakdown"
-        )
+        finance.render()
 
     with tab_hr:
         st.subheader("HR, Attrition & eNPS Pulse (TODO)")
