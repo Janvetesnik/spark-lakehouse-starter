@@ -328,9 +328,18 @@ sense_landing_files
   gates require. `dq_gold_gate` is a real `dq/gate.py --layer gold` task (since PR #10) for
   `gold_department_finance` and `gold_survey_comment_sentiment`; every new mart adds its
   `_gold_task("<job>")` and its table to `GOLD_GATE_TABLES`.
+- **Range backfills are chunked, single days are not:** Bronze (`--end-date`, PR #9) and Silver
+  finance (PR #13) process a date range in 31-day chunks with one Delta write per table and
+  chunk and one audit write per chunk; every day is still evaluated and audited separately. On
+  the Windows bind mount each Delta commit lists the growing `_delta_log`, so day-by-day ranges
+  slowed down to minutes per day (Silver finance: ~12 min/day). Chunked: Silver finance 200 days
+  in ~70 min instead of 40+ h. Late duplicates use the first Bronze delivery of every key, so a
+  key counts as "already delivered" for day D exactly as in the day-by-day rule. Unit tests prove
+  chunked == day by day (tables and audit). Airflow runs one day per DAG run and uses the
+  unchanged single-day path.
 - **Same user for Airflow and Spark (UID 185):** both write to the bind-mounted `./lakehouse`.
 
-### 7.2 Evidence (real data, 3–4 Dec 2026)
+### 7.2 Evidence (real data, 3–5 Dec 2026)
 | Evidence | File |
 | :--- | :--- |
 | Full DAG green for Friday 2026-01-02 (Bronze, Bronze gate, HR Silver, Silver gate) | `docs/img/airflow_2026-01-02_graph_green.png` |
@@ -340,6 +349,8 @@ sense_landing_files
 | Retry handling: `ingest_hr` try 1 killed (heartbeat), try 2 success | `docs/img/airflow_retry_ingest_hr.png` |
 | Full 200-day Bronze backfill (chunked): `RESULT: ALL OK`, 4,522 PASS / 400 WARN / 0 FAIL, 83 min | `docs/img/bronze_200d_backfill_all_ok.png` |
 | Full DAG green for 2026-01-14 including the first Gold task (NLP mart) and the real `dq_gold_gate` | `docs/img/airflow_2026-01-14_gold_nlp_green.png` |
+| Silver finance on 200 days (chunked, ~70 min): 62,480 invoices = 61,832 valid + 648 orphans in quarantine; 101,491 expenses = 92,264 valid + 9,227 duplicates removed; 0 NULL `amount_eur`, 0 unparseable dates; net invoiced revenue EUR 354,424,355.10; `check_silver_finance_counts.py --start 2026-01-01 --end 2026-07-19` → `RESULT: ALL OK` | `docs/img/silver_finance_200d_all_ok.png` |
+| `gold_department_finance` on 200 days (batch 2026-07-19): 294 rows = 6 departments × 7 categories × 7 months, Σ `expense_count` = 92,264 = `silver_expenses`; Gold gate 7 PASS / 0 WARN / 0 FAIL (every department has headcount, utilization within 0–100 %) | console output (5 Dec 2026) |
 | Silver HR on 200 days: SCD2 as of 2026-07-19 = 1,200 employees / 1,399 versions, 113 terminated, timesheets reconciliation FAIL rows = 0, `check_silver_hr_counts.py` → `RESULT: ALL OK` | `docs/img/silver_hr_200d_all_ok.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
 
