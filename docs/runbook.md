@@ -211,7 +211,16 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
   /opt/workspace/dq/gate.py --layer gold --batch-date 2026-01-14 \
   --tables gold_department_finance,gold_survey_comment_sentiment
+# the tables and columns the Streamlit views read (Airflow task refresh_reporting_layer)
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  --conf spark.log.level=WARN /opt/workspace/dq/reporting_check.py --batch-date 2026-01-14 \
+  --tables gold_department_finance,gold_survey_comment_sentiment
 ```
+`reporting_check.py` prints one line per check and
+`Reporting check batch_date=...: X PASS, Y WARN, Z FAIL` (exit code 1 on any FAIL). A WARN
+`non_empty` is expected for `gold_survey_comment_sentiment` before the first pulse wave
+(2026-01-09). On 2026-07-19 with the 4 current marts it gives 16 PASS / 0 WARN / 0 FAIL.
+
 `build_department_finance` prints `[gold] gold_department_finance batch_date=...: rows=...,
 expenses=..., departments=..., months=...`; `expenses` must equal the number of
 `silver_expenses` rows up to the batch date (reconciliation check).
@@ -283,7 +292,8 @@ Airflow runs for single days and re-runs, and the chunked range CLIs for ranges 
    | 5 | `scripts/backfill_silver_days.py` | `--start S --end E` (surveys: 0 days) |
    | 6 | `spark_jobs/gold/build_department_finance.py`, `build_project_profitability.py`, `build_survey_comment_sentiment.py` (+ the A/C marts) | `--batch-date E` |
    | 7 | `dq/gate.py` | `--layer gold --batch-date E --tables ...` |
-   | 8 | `scripts/check_coverage.py` | `--start S --end E` |
+   | 8 | `dq/reporting_check.py` | `--batch-date E --tables ...` (same Gold tables) |
+   | 9 | `scripts/check_coverage.py` | `--start S --end E` |
 
    Estimate from the 200-day runs: about 3 h. `airflow dags backfill ... -s 2026-07-20 -e
    2026-09-27` gives the same result, but at ~1.7 h per day it is only practical for a few days
