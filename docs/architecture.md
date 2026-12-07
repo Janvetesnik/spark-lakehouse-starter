@@ -372,8 +372,9 @@ sense_landing_files
 | Full 200-day Bronze backfill (chunked): `RESULT: ALL OK`, 4,522 PASS / 400 WARN / 0 FAIL, 83 min | `docs/img/bronze_200d_backfill_all_ok.png` |
 | Full DAG green for 2026-01-14 including the first Gold task (NLP mart) and the real `dq_gold_gate` | `docs/img/airflow_2026-01-14_gold_nlp_green.png` |
 | Silver finance on 200 days (chunked, ~70 min): 62,480 invoices = 61,832 valid + 648 orphans in quarantine; 101,491 expenses = 92,264 valid + 9,227 duplicates removed; 0 NULL `amount_eur`, 0 unparseable dates; net invoiced revenue EUR 354,424,355.10; `check_silver_finance_counts.py --start 2026-01-01 --end 2026-07-19` → `RESULT: ALL OK` | `docs/img/silver_finance_200d_all_ok.png` |
-| `gold_department_finance` on 200 days (batch 2026-07-19): 294 rows = 6 departments × 7 categories × 7 months, Σ `expense_count` = 92,264 = `silver_expenses`; Gold gate 7 PASS / 0 WARN / 0 FAIL (every department has headcount, utilization within 0–100 %) | console output (5 Dec 2026) |
 | Silver HR on 200 days: SCD2 as of 2026-07-19 = 1,200 employees / 1,399 versions, 113 terminated, timesheets reconciliation FAIL rows = 0, `check_silver_hr_counts.py` → `RESULT: ALL OK` | `docs/img/silver_hr_200d_all_ok.png` |
+| Silver timesheets, CRM events and surveys on 200 days (`backfill_silver_days.py`, 167 min; timesheets + CRM ≈ 88 min): `check_coverage.py` → every daily Silver table `complete` (200 days; surveys 16 pulse days); timesheets 507,382 Bronze rows = 370,596 valid + 90,710 quarantined + 46,076 duplicates, 4,035 post-termination rows = raw Bronze count, reconciliation FAIL rows 0, `check_silver_hr_counts.py --start 2026-01-01 --end 2026-07-19` → `RESULT: ALL OK`; CRM 601,497 events, 0 quarantined; surveys 1,943 responses / 19,431 answers | `docs/img/silver_200d_coverage_complete.png` |
+| All Gold marts rebuilt on 200 days after the Silver backfill (batch 2026-07-19): `gold_project_profitability` 5,600 rows = 800 projects × 7 months, 61,832 invoices and 370,596 timesheets reconciled, 0 timesheets without a point-in-time rate, net revenue EUR 354,424,355.44 (Silver 354,424,355.10, per-row rounding), labor cost EUR 60,758,510.57; `gold_department_finance` 294 rows, Σ `expense_count` 92,264 = `silver_expenses`; `gold_survey_comment_sentiment` 21,099 comments (8,709 positive / 7,658 neutral / 4,732 negative); Gold gate **24 PASS / 0 WARN / 0 FAIL** | `docs/img/gold_200d_gate_all_pass.png` |
 | Full DAG green for 2026-07-19 (last dev day): all 26 tasks incl. Silver finance, `build_department_finance`, `build_survey_comment_sentiment` and the three gates; 1 h 44 min (Bronze ≈ 35, Silver ≈ 60, Gold + gates ≈ 8 min) | `docs/img/airflow_2026-07-19_full_finance_gold_green.png` |
 | Full-pipeline idempotency: Airflow re-run (Clear) of 2026-07-19, `check_idempotency.py compare` → `RESULT: ALL OK`: 31 Delta tables identical (rows + content hash), DQ statuses identical, audit 9,238 → 9,238 rows | `docs/img/idempotency_2026-07-19_all_ok.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
@@ -383,6 +384,8 @@ sense_landing_files
 ![Retry of ingest_hr](img/airflow_retry_ingest_hr.png)
 ![DAG run 2026-07-19](img/airflow_2026-07-19_full_finance_gold_green.png)
 ![Idempotency re-run 2026-07-19](img/idempotency_2026-07-19_all_ok.png)
+![Silver coverage after the 200-day backfill](img/silver_200d_coverage_complete.png)
+![Gold on 200 days, Gold gate](img/gold_200d_gate_all_pass.png)
 
 ### 7.3 Reporting layer (`reporting/`)
 - **Streamlit + DuckDB `delta_scan`** (`reporting/db.py`): DuckDB reads the Delta tables directly

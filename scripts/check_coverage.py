@@ -24,6 +24,7 @@ from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_sessio
 
 INFORMATIONAL = ("fx_rates", "employee_surveys", "survey_responses", "survey_answers")
 FULL_LOADS = ("clients", "projects", "survey_questions")
+REBUILT_AS_OF = ("silver_employees_scd2", "silver_fx_rates_daily")  # whole table rebuilt per run
 
 
 def expected_days(start: str, end: str) -> int:
@@ -60,6 +61,8 @@ def main() -> None:
                 days = int(row["days"])
                 if days == expected:
                     note = "complete"
+                elif name in REBUILT_AS_OF:
+                    note = "rebuilt as of the last processed day"
                 elif name.endswith(FULL_LOADS):
                     note = "full load (latest snapshot)"
                 elif layer == "silver_quarantine":

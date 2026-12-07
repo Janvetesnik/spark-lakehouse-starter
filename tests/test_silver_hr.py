@@ -414,3 +414,40 @@ def test_timesheets_require_employees_scd2(spark, tmp_path: Path) -> None:
     root = tmp_path / "lakehouse"
     with pytest.raises(RuntimeError, match="transform_employees_scd2"):
         ts_job.run(spark, D1, lakehouse_root=str(root))
+
+
+def test_timesheets_chunked_range_matches_day_by_day(spark, tmp_path: Path) -> None:
+    """`run_chunk` (range backfill) == `run` day by day: tables, quarantine, audit, counts."""
+    roots = {name: tmp_path / name for name in ("daily", "chunk")}
+    for root in roots.values():
+        _seed_bronze(spark, root)
+        scd2_job.run(spark, D3, lakehouse_root=str(root), run_id="scd2")
+
+    days = [D1, D2, D3]  # A1 is delivered on D1 and again on D2: a late duplicate in the chunk
+    daily = {d: ts_job.run(spark, d, lakehouse_root=str(roots["daily"]), run_id="r") for d in days}
+    chunk = ts_job.run_chunk(spark, days, lakehouse_root=str(roots["chunk"]), run_id="r")
+    assert chunk == daily
+    assert chunk[D2]["dedup_late"] == 1
+    # re-running the chunk is idempotent
+    assert ts_job.run_chunk(spark, days, lakehouse_root=str(roots["chunk"]), run_id="r") == daily
+
+    for parts, drop in (
+        (("silver", "silver_timesheets"), ("_silver_updated_at",)),
+        (("silver_quarantine", "timesheets"), ("_quarantined_at",)),
+    ):
+        assert _snapshot(_load(spark, roots["chunk"], *parts), drop) == _snapshot(
+            _load(spark, roots["daily"], *parts), drop
+        ), parts
+
+    def audit(root: Path) -> list[tuple]:
+        rows = (
+            _load(spark, root, "dq", "dq_audit_results")
+            .filter("table_name = 'silver_timesheets'")
+            .collect()
+        )
+        return sorted(
+            (r["batch_date"], r["check_name"], r["status"], r["failed_count"], r["total_count"])
+            for r in rows
+        )
+
+    assert audit(roots["chunk"]) == audit(roots["daily"])

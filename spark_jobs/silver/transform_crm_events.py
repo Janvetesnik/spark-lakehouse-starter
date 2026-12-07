@@ -24,6 +24,8 @@ Idempotent: the `_batch_date` partition of both tables is replaced, never append
 from __future__ import annotations
 
 import argparse
+from datetime import date
+from functools import reduce
 
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
@@ -43,9 +45,13 @@ from dq.checks import (
     check_value_range,
 )
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
-from spark_jobs.bronze.common import write_daily_partition
+from spark_jobs.bronze.common import write_daily_partition, write_daily_partitions
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.silver.common import default_run_id, write_quarantine
+from spark_jobs.silver.common import (
+    default_run_id,
+    write_quarantine,
+    write_quarantine_partitions,
+)
 
 EVENT_TYPES = ("page_view", "support_ticket", "contract_renewal", "api_call", "meeting_logged")
 SKEW_STRATEGIES = ("broadcast", "baseline")
@@ -189,6 +195,46 @@ def split_valid_and_quarantine(enriched: DataFrame, batch_date: str) -> tuple[Da
     return valid, quarantine
 
 
+def _day_checks(
+    silver_today: DataFrame,
+    source_count: int,
+    valid_count: int,
+    quarantined_count: int,
+    deduplicated_count: int,
+    resolved_run_id: str,
+    batch_date: str,
+) -> list:
+    """DQ checks of one `batch_date` (same list for the single-day and the chunked path)."""
+    ctx = {"run_id": resolved_run_id, "batch_date": batch_date, "layer": "silver"}
+    table = "silver_crm_events"
+    results = [
+        check_not_null(silver_today, "event_id", table_name=table, severity="ERROR", **ctx),
+        check_not_null(silver_today, "event_ts", table_name=table, severity="ERROR", **ctx),
+        check_unique_key(silver_today, ["event_id"], table_name=table, **ctx),
+        check_accepted_values(
+            silver_today, "event_type", EVENT_TYPES, allow_null=False, table_name=table, **ctx
+        ),
+        check_value_range(silver_today, "api_latency_ms", min_value=0, table_name=table, **ctx),
+        check_reconciliation(
+            source_count,
+            valid_count,
+            quarantined_count,
+            deduplicated_count,
+            table_name=table,
+            run_id=resolved_run_id,
+            batch_date=batch_date,
+        ),
+        check_quarantine_ratio(
+            valid_count,
+            quarantined_count,
+            table_name=table,
+            run_id=resolved_run_id,
+            batch_date=batch_date,
+        ),
+    ]
+    return results
+
+
 def transform_crm_events(
     spark: SparkSession,
     batch_date: str,
@@ -223,33 +269,15 @@ def transform_crm_events(
     quarantined_count = quarantine_today.count()
     deduplicated_count = source_count - valid_count - quarantined_count
 
-    ctx = {"run_id": resolved_run_id, "batch_date": batch_date, "layer": "silver"}
-    table = "silver_crm_events"
-    results = [
-        check_not_null(silver_today, "event_id", table_name=table, severity="ERROR", **ctx),
-        check_not_null(silver_today, "event_ts", table_name=table, severity="ERROR", **ctx),
-        check_unique_key(silver_today, ["event_id"], table_name=table, **ctx),
-        check_accepted_values(
-            silver_today, "event_type", EVENT_TYPES, allow_null=False, table_name=table, **ctx
-        ),
-        check_value_range(silver_today, "api_latency_ms", min_value=0, table_name=table, **ctx),
-        check_reconciliation(
-            source_count,
-            valid_count,
-            quarantined_count,
-            deduplicated_count,
-            table_name=table,
-            run_id=resolved_run_id,
-            batch_date=batch_date,
-        ),
-        check_quarantine_ratio(
-            valid_count,
-            quarantined_count,
-            table_name=table,
-            run_id=resolved_run_id,
-            batch_date=batch_date,
-        ),
-    ]
+    results = _day_checks(
+        silver_today,
+        source_count,
+        valid_count,
+        quarantined_count,
+        deduplicated_count,
+        resolved_run_id,
+        batch_date,
+    )
     write_audit_results(spark, results, audit_path)
     enforce_dq_gate(results)
 
@@ -259,6 +287,82 @@ def transform_crm_events(
         "quarantined": quarantined_count,
         "deduplicated": deduplicated_count,
     }
+
+
+def transform_crm_events_chunk(
+    spark: SparkSession,
+    days: list[str],
+    lakehouse_root: str | None = None,
+    run_id: str | None = None,
+    skew_strategy: str = "broadcast",
+) -> dict[str, dict[str, int]]:
+    """Process consecutive `days` with one Delta write per table and one audit write.
+
+    Every day is transformed exactly like `transform_crm_events` (dedup within the day's batch,
+    same enrichment, same split, same checks on the stored partition), so tables and audit are
+    identical to running the days one by one; only the number of Delta commits changes
+    (range backfills; the Airflow DAG keeps the single-day function).
+    """
+    root = get_lakehouse_root(lakehouse_root)
+    silver_path = join_path(root, "silver", "silver_crm_events")
+    quarantine_path = join_path(root, "silver_quarantine", "crm_events")
+    audit_path = join_path(root, "dq", "dq_audit_results")
+    day_values = [date.fromisoformat(d) for d in days]
+
+    bronze = spark.read.format("delta").load(join_path(root, "bronze", "crm_events"))
+    chunk = bronze.filter(F.col("_batch_date").isin(day_values)).cache()
+    clients = spark.read.format("delta").load(join_path(root, "silver", "silver_clients")).cache()
+
+    sources: dict[str, DataFrame] = {}
+    valids: list[DataFrame] = []
+    quarantines: list[DataFrame] = []
+    for day in days:
+        sources[day] = chunk.filter(F.col("_batch_date") == F.to_date(F.lit(day)))
+        enriched = enrich_with_client_tier(
+            deduplicate_events(parse_events(sources[day])), clients, skew_strategy
+        )
+        valid, quarantine = split_valid_and_quarantine(enriched, day)
+        valids.append(valid)
+        quarantines.append(quarantine)
+
+    def union(frames: list[DataFrame]) -> DataFrame:
+        return reduce(lambda a, b: a.unionByName(b), frames)
+
+    write_daily_partitions(union(valids), silver_path, days)
+    write_quarantine_partitions(spark, union(quarantines), quarantine_path, days)
+
+    in_chunk = F.col("_batch_date").isin(day_values)
+    silver_chunk = spark.read.format("delta").load(silver_path).filter(in_chunk).cache()
+    quarantine_chunk = spark.read.format("delta").load(quarantine_path).filter(in_chunk).cache()
+
+    results: list = []
+    per_day: dict[str, dict[str, int]] = {}
+    for day in days:
+        today = F.col("_batch_date") == F.to_date(F.lit(day))
+        silver_today = silver_chunk.filter(today)
+        source_count = sources[day].count()
+        valid_count = silver_today.count()
+        quarantined_count = quarantine_chunk.filter(today).count()
+        deduplicated_count = source_count - valid_count - quarantined_count
+        results += _day_checks(
+            silver_today,
+            source_count,
+            valid_count,
+            quarantined_count,
+            deduplicated_count,
+            run_id or default_run_id(day),
+            day,
+        )
+        per_day[day] = {
+            "source": source_count,
+            "valid": valid_count,
+            "quarantined": quarantined_count,
+            "deduplicated": deduplicated_count,
+        }
+    write_audit_results(spark, results, audit_path)
+    spark.catalog.clearCache()
+    enforce_dq_gate(results)
+    return per_day
 
 
 def parse_args() -> argparse.Namespace:
