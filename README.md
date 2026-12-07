@@ -1,157 +1,187 @@
-# CorpTech Enterprise Lakehouse & Medallion Pipeline (Starter)
+# CorpTech Enterprise Lakehouse – Medallion Pipeline (team Terabyte Me)
 
-Student starter repository for the **Apache Spark Lakehouse & Medallion Architecture** course project.
+A local **Apache Spark 3.5.5 + Delta Lake 3.3.0** lakehouse for the 4IT346 course project. It covers:
+- the Medallion layers (`Bronze → Silver → Gold`);
+- a hard/soft **Data Quality** framework with quarantine tables and a persisted `dq_audit_results`;
+- **Airflow 2.10.5** orchestration with DQ gates per layer;
+- a **Streamlit + DuckDB** reporting layer that reads only Gold and DQ tables.
 
-- **Assignment Specification:** [`docs/STUDENT_ASSIGNMENT.md`](./docs/STUDENT_ASSIGNMENT.md)
-- **14-Day Data Sanity Checks & KPI Glossary:** [`docs/SANITY_CHECKS.md`](./docs/SANITY_CHECKS.md)
-- **Architecture Design Template (Student Deliverable):** [`docs/architecture.md`](./docs/architecture.md)
-- **Operations Runbook (Student Deliverable):** [`docs/runbook.md`](./docs/runbook.md)
+| Document | Content |
+| :--- | :--- |
+| [`docs/STUDENT_ASSIGNMENT.md`](./docs/STUDENT_ASSIGNMENT.md) | Assignment specification and grading rubric |
+| [`docs/SANITY_CHECKS.md`](./docs/SANITY_CHECKS.md) | Expected 14-day / 200-day numbers and KPI glossary |
+| [`docs/architecture.md`](./docs/architecture.md) | Architecture, SCD2 design, DQ design, orchestration, evidence table with screenshots |
+| [`docs/runbook.md`](./docs/runbook.md) | Setup, every job command, backfills, holdout procedure, idempotency check, troubleshooting |
+| [`docs/skew_evidence.md`](./docs/skew_evidence.md) | Skew analysis of the `crm_events` client join (baseline vs. broadcast) |
+| [`docs/nlp_comment_sentiment.md`](./docs/nlp_comment_sentiment.md) | NLP bonus: sentiment and topics of survey comments |
 
 ---
 
-## Repository Layout
+## Team and ownership
+
+| Role | Member | Scope |
+| :--- | :--- | :--- |
+| A – HR | Vilém Havrda | `silver_employees_scd2` (SCD Type 2), `silver_timesheets`, Gold HR/eNPS and churn features, View 2 HR |
+| B – Finance | Farid Hajizada | `silver_projects` / `silver_invoices` / `silver_expenses` (FX to EUR), `gold_project_profitability` + `gold_project_summary`, View 1 Finance |
+| C – CRM, surveys, FX | Jiří Husák | `silver_fx_rates_daily` (forward-fill), `silver_crm_events` (skew-aware join), survey responses/answers, Gold client engagement, View 3 CRM |
+| D – Integration | Jan Vetešník | Bronze (all 10 datasets), DQ framework and gates, Airflow DAG, CI, range backfills, idempotency check, `gold_department_finance`, NLP bonus mart, View 4 DQ Health, docs |
+
+---
+
+## Architecture in one picture
 
 ```text
-spark-lakehouse-starter/
-├── .github/workflows/ci.yml      # Out-of-the-box CI & security workflow (uv, pytest, Gitleaks, Semgrep, Trivy)
-├── .gitleaks.toml                # Gitleaks secret scan configuration
-├── .semgrepignore                # Semgrep OSS exclusion list
-├── docker/
-│   ├── airflow/Dockerfile        # Airflow 2.10.5 (LocalExecutor) + PySpark 3.5.5 + Delta JARs
-│   ├── reporting/Dockerfile      # Streamlit + DuckDB (with pre-installed delta extension)
-│   └── spark/Dockerfile          # Spark 3.5.5 + Delta Lake 3.3.0 + Hadoop-AWS 3.3.4 JARs
-├── docker-compose.yml            # Reproducible stack (+ optional --profile minio)
-├── pyproject.toml                # Python dependency specification & pytest/ruff config
-├── uv.lock                       # Reproducible dependency lockfile
-├── .env.example                  # Environment variable template
-├── scripts/
-│   ├── download_data.py          # Manifest-driven Cloudflare R2 downloader & verifier
-│   ├── download_data.sh          # Linux/macOS wrapper (uses uv / python3 / docker)
-│   └── download_data.ps1         # Windows PowerShell wrapper (uses uv / python / docker)
-├── dags/
-│   └── medallion_daily_dag.py    # Parameterized Airflow DAG (`clients` wired + TODO tasks)
-├── spark_jobs/
-│   ├── common/spark_session.py   # Shared Delta/S3A SparkSession builder & path helpers
-│   ├── bronze/                   # Reference `ingest_clients.py` + TODO skeletons
-│   ├── silver/                   # Reference `transform_clients.py` + TODO skeletons
-│   └── gold/                     # TODO skeletons for the 5 Gold marts
-├── dq/
-│   ├── framework.py              # `DQCheckResult`, `dq_audit_results` Delta writer, gate runner
-│   └── checks.py                 # TODO skeletons for full Bronze/Silver/Gold DQ suite
-├── reporting/
-│   ├── db.py                     # DuckDB `delta_scan` helper
-│   └── app.py                    # Streamlit Home status page + 4 TODO view tabs
-├── tests/
-│   ├── conftest.py               # PySpark local session fixture
-│   ├── test_clients_pipeline.py  # Working tests for reference `clients` Bronze/Silver & DQ audit
-│   └── test_download_data.py     # Unit tests for manifest-driven R2 downloader & verification
-└── docs/
-    ├── STUDENT_ASSIGNMENT.md
-    ├── SANITY_CHECKS.md
-    ├── architecture.md
-    └── runbook.md
+data/landing (R2 download, SHA-256 verified)
+  └─▶ Bronze   10 Delta tables, raw + metadata (_batch_date, _ingested_at, _source_file), partitioned by _batch_date
+        └─▶ dq_bronze_gate
+              └─▶ Silver   typed, deduplicated, SCD2 / FX forward-fill / EUR conversion
+                    │      rejected rows → silver_quarantine/<table> with dq_reasons (no silent loss)
+                    └─▶ dq_silver_gate
+                          └─▶ Gold   business marts rebuilt as of batch_date
+                                └─▶ dq_gold_gate
+                                      └─▶ refresh_reporting_layer   (tables + columns the views read)
+                                            └─▶ Streamlit views (DuckDB delta_scan on Gold + dq_audit_results)
 ```
+
+Every Spark job writes its checks to `lakehouse/dq/dq_audit_results`. A gate fails when a hard
+rule fails, or when a required table has no audit rows for the day ("no silent skips").
 
 ---
 
 ## Quickstart
 
 ### 1. Prerequisites
-- **Docker Desktop** with **Docker Compose v2** (`docker compose`)
-- *(Optional)* [`uv`](https://docs.astral.sh/uv/) for local linting/formatting without containers
+- **Docker Desktop** with Docker Compose v2, and Git.
+- *(Optional)* [`uv`](https://docs.astral.sh/uv/) for local lint and the reporting tests.
 
-> **Windows Note:** Running Spark and `pytest` inside the provided Docker containers avoids local Hadoop `winutils.exe` and JVM version issues.
+> **Windows:** run Spark and `pytest` inside the containers. No local Java or `winutils.exe` is
+> needed.
 
-### 2. Configure & Start the Local Stack
+### 2. Configure and start the stack
 ```bash
-cp .env.example .env
+cp .env.example .env          # PowerShell: copy .env.example .env
 docker compose up -d --build
 ```
-*(To also start a local S3-compatible MinIO server, run `docker compose --profile minio up -d --build`.)*
+In `.env`, fill in the `R2_*` values from the instructor, and keep `R2_PREFIX=course-2026/archives`
+and `AIRFLOW_UID=185`. **Never commit `.env`**; Gitleaks scans every push.
 
-### 3. Download & Verify the Landing Dataset
-The course dataset contains **200 development days** (`2026-01-01` – `2026-07-19`) distributed via **Cloudflare R2** using a SHA-256 manifest (`MANIFEST.sha256`) under `R2_PREFIX=course-2026`. *(An additional **70-day holdout**, `2026-07-20` – `2026-09-27`, is reserved for final grading and out-of-time evaluation.)*
-
-Fill in the `R2_*` variables provided by your instructor in `.env`, then run:
-
-**macOS / Linux / Git Bash:**
-```bash
-./scripts/download_data.sh
-```
-
-**Windows (PowerShell):**
+### 3. Download and verify the dataset (200 days, `2026-01-01` – `2026-07-19`)
 ```powershell
-.\scripts\download_data.ps1
+.\scripts\download_data.ps1          # macOS / Linux: ./scripts/download_data.sh
 ```
+The script downloads the archive listed in `MANIFEST.sha256`, verifies its SHA-256 and extracts it
+into `./data/landing`. Expected: 10 dataset folders, `fx_rates` with 142 partitions (weekdays
+only) and `employee_surveys` with 16 (pulse waves only).
 
-*(Both wrappers invoke `scripts/download_data.py`, which reads `MANIFEST.sha256` from Cloudflare R2, downloads and SHA-256-verifies the listed archive before extracting it into `./data/landing`, and checks all 10 required dataset folders. Pass `--verify-only` / `-VerifyOnly` to re-verify locally without downloading, or `--url` / `-Url` for a direct HTTP mirror.)*
-
-### 4. Run the Reference `clients` Mini-Pipeline
+### 4. Run one day end to end (Airflow)
+Open http://localhost:8080 (`admin` / `admin`), **unpause** `medallion_daily_pipeline`, then:
 ```bash
-docker compose exec spark-master spark-submit \
-  --master spark://spark-master:7077 \
-  /opt/workspace/spark_jobs/bronze/ingest_clients.py \
-  --batch-date 2026-01-01
-
-docker compose exec spark-master spark-submit \
-  --master spark://spark-master:7077 \
-  /opt/workspace/spark_jobs/silver/transform_clients.py \
-  --batch-date 2026-01-01
+docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipeline -e 2026-01-02T00:00:00
 ```
+- One DAG run = one logical day.
+- Measured on a 2-core laptop: about 1 h 44 min for the full DAG of 2026-07-19.
+- Pause the DAG when you are done. The scheduled run for "today" correctly fails at
+  `sense_landing_files`, because the dataset has no files for that day.
 
-### 5. Run Unit Tests
+### 5. Load all 200 days (range backfill: hours instead of ~340 h of daily DAG runs)
+Every command runs as
+`docker compose exec spark-master spark-submit --master spark://spark-master:7077 --driver-memory 2g --conf spark.log.level=WARN /opt/workspace/<script> <arguments>`.
+Run them in this order (`S` = `2026-01-01`, `E` = `2026-07-19`):
+
+| # | Script | Arguments |
+| :---: | :--- | :--- |
+| 1 | `spark_jobs/bronze/ingest_clients.py`, `ingest_reference.py` | `--batch-date E` |
+| 2 | `spark_jobs/bronze/ingest_hr.py`, `ingest_finance.py`, `ingest_crm_surveys.py` | `--batch-date S --end-date E` |
+| 3 | `spark_jobs/silver/transform_clients.py`, `transform_fx_rates.py` | `--batch-date E` |
+| 4 | `spark_jobs/silver/transform_employees_scd2.py` | `--batch-date S --end-date E` |
+| 5 | `spark_jobs/silver/transform_invoices_expenses.py` | `--batch-date S --end-date E` |
+| 6 | `scripts/backfill_silver_days.py` (timesheets, CRM events, surveys) | `--start S --end E` |
+| 7 | every `spark_jobs/gold/build_*.py` that is wired into the DAG | `--batch-date E` |
+| 8 | `dq/gate.py` | `--layer gold --batch-date E --tables <Gold tables>` |
+| 9 | `dq/reporting_check.py` | `--batch-date E --tables <Gold tables>` |
+| 10 | `scripts/check_coverage.py` | `--start S --end E` |
+
+Measured on the 2-core laptop:
+- Bronze: about 1.5 h;
+- Silver finance: about 70 min;
+- timesheets + CRM events + surveys: 167 min.
+
+The range CLIs process 31-day chunks: one Delta write per table and chunk, with the DQ checks still
+evaluated per day. Tests prove they give exactly the same tables, quarantine and audit as the
+day-by-day run. The same procedure loads the **70-day holdout** (`2026-07-20` – `2026-09-27`), see
+[`docs/runbook.md`](./docs/runbook.md) §4.1.
+
+### 6. Verify
 ```bash
-docker compose run --rm spark-master pytest -v
+# sanity numbers vs. docs/SANITY_CHECKS.md -> "RESULT: ALL OK"
+.../scripts/check_bronze_counts.py --start 2026-01-01 --end 2026-07-19
+.../scripts/check_silver_hr_counts.py --start 2026-01-01 --end 2026-07-19
+.../scripts/check_silver_finance_counts.py --start 2026-01-01 --end 2026-07-19
+# idempotency: snapshot, re-run the same day(s), snapshot, compare -> "RESULT: ALL OK"
+.../scripts/check_idempotency.py snapshot --label before
+.../scripts/check_idempotency.py snapshot --label after
+.../scripts/check_idempotency.py compare --before before --after after
+```
+(`...` = the `spark-submit` prefix from step 5.)
+
+### 7. Open the dashboard
+http://localhost:8501. The tabs are Overview, 1. Finance & Profitability, 2. HR, Attrition & eNPS
+(with the NLP comment insights), 3. CRM Engagement and 4. Pipeline & DQ Health.
+
+### 8. Tests and lint
+```bash
+docker compose run --rm spark-master pytest -v     # PySpark, DQ and downloader tests
+uv run pytest tests/test_reporting_*.py -v         # reporting metrics (pure pandas)
+uv run ruff check .
+uv run ruff format --check .
 ```
 
 ---
 
-## CI & Security Checks
+## Repository layout
 
-An out-of-the-box GitHub Actions workflow ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs automatically on pushes and pull requests to `main` and `develop` without requiring paid tokens or external SaaS licenses:
+```text
+├── dags/medallion_daily_dag.py   # Airflow DAG: sensor → Bronze → gate → Silver → gate → Gold → gate → reporting check
+├── spark_jobs/
+│   ├── common/spark_session.py   # Delta SparkSession builder and path helpers
+│   ├── bronze/                   # ingest_clients / reference / hr / finance / crm_surveys (single day or --end-date range)
+│   ├── silver/                   # clients, employees_scd2, timesheets, fx_rates, invoices_expenses, crm_events, surveys
+│   └── gold/                     # build_* marts (rebuilt as of --batch-date)
+├── dq/
+│   ├── framework.py              # DQCheckResult, dq_audit_results writer, enforce_dq_gate
+│   ├── checks.py                 # reusable hard/soft rules (schema, keys, SCD2, reconciliation, ratios, FK, ranges)
+│   ├── gate.py                   # layer gate used by dq_bronze/silver/gold_gate
+│   └── reporting_check.py        # refresh_reporting_layer: tables and columns the views read
+├── reporting/                    # Streamlit app, views/, *_metrics.py (pure pandas), db.py (DuckDB delta_scan)
+├── scripts/                      # R2 downloader, sanity/coverage/idempotency checks, range backfill, skew benchmark
+├── tests/                        # PySpark + DQ + reporting unit tests (one shared SparkSession)
+└── docs/                         # architecture, runbook, sanity checks, skew + NLP evidence, img/
+```
+
+---
+
+## CI
+
+GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs on every push and
+pull request:
 
 | Job | Checks |
 | :--- | :--- |
-| **`lint-and-uv`** | `uv lock --check`, `uv sync --frozen --dev`, `ruff check .`, `ruff format --check .`, `bash -n scripts/download_data.sh`, `docker compose config --quiet` |
-| **`unit-tests`** | `uv run pytest -v` on Python 3.11 + Temurin Java 17 |
-| **`gitleaks`** | Full Git history secret scan via OSS Gitleaks binary ([`.gitleaks.toml`](./.gitleaks.toml)) |
-| **`semgrep`** | OSS SAST across Python, Dockerfiles, Compose, and secrets (`semgrep scan`) |
-| **`trivy`** | `CRITICAL,HIGH` vulnerability, secret, and Dockerfile/Compose IaC scans (`aquasecurity/trivy-action`) |
-
-Run the local `uv` and Ruff checks before committing:
-```bash
-uv lock --check
-uv run --no-project --with ruff ruff check .
-uv run --no-project --with ruff ruff format --check .
-```
+| `lint-and-uv` | `uv lock --check`, `ruff check`, `ruff format --check`, shell syntax, `docker compose config` |
+| `unit-tests` | `uv run pytest -v` (Python 3.11 + Java 17, the whole suite in one SparkSession) |
+| `gitleaks` | secret scan of the full Git history |
+| `semgrep` | OSS SAST |
+| `trivy` | vulnerability, secret and IaC scans |
 
 ---
 
-## Local Service URLs
+## Local service URLs
 
 | Service | URL | Credentials |
 | :--- | :--- | :--- |
-| **Apache Airflow** | http://localhost:8080 | `admin` / `admin` |
-| **Spark Master UI** | http://localhost:8081 | — |
-| **Spark Worker UI** | http://localhost:8082 | — |
-| **Spark History Server** | http://localhost:18080 | — |
-| **Streamlit Reporting UI** | http://localhost:8501 | — |
-| **MinIO Console** *(optional)* | http://localhost:9001 | `minioadmin` / `minioadmin` |
-
----
-
-## What Is Provided vs. What You Must Implement
-
-### Provided in Starter
-- Dockerized **Spark 3.5.5 + Delta Lake 3.3.0 + Airflow 2.10.5 + DuckDB/Streamlit** environment (with JARs pre-baked for offline execution)
-- Manifest-driven Cloudflare R2 dataset download & verification scripts (`scripts/download_data.{py,sh,ps1}`)
-- Shared `SparkSession` builder (`spark_jobs/common/spark_session.py`)
-- Reference Bronze → Silver mini-pipeline for **`clients`** (`ingest_clients.py` & `transform_clients.py`), `dq_audit_results` schema/writer (`dq/framework.py`), and unit tests (`tests/test_clients_pipeline.py`)
-- Parameterized Airflow DAG skeleton (`dags/medallion_daily_dag.py`) and Streamlit overview skeleton (`reporting/app.py`)
-
-### Student Deliverables (`TODO`)
-1. **Bronze Ingestion:** Implement `ingest_reference.py`, `ingest_hr.py`, `ingest_finance.py`, and `ingest_crm_surveys.py` with idempotent `_batch_date` partitioning.
-2. **Silver Transformations & Quarantine:** Implement `employees` SCD Type 2, `timesheets` dedup/quarantine, `fx_rates` calendar spine + LOCF, `invoices` & `expenses` EU date parsing + FX normalization + orphan quarantine, `crm_events` skew-mitigated join (with Spark UI evidence in `docs/architecture.md`), and `employee_surveys` explode + bounds checks.
-3. **Gold Data Marts:** Implement all 5 Gold tables (`gold_project_profitability`, `gold_department_finance`, `gold_client_engagement`, `gold_hr_enps_analytics`, `gold_employee_churn_features`).
-4. **Data Quality Gates:** Implement full Hard/Soft checks in `dq/checks.py` and wire `dq_*_gate` tasks in Airflow.
-5. **Orchestration & Reporting:** Wire all tasks in `dags/medallion_daily_dag.py`, build the 4 views in `reporting/app.py`, add tests in `tests/`, and complete `docs/architecture.md` and `docs/runbook.md`.
+| Apache Airflow | http://localhost:8080 | `admin` / `admin` |
+| Spark Master UI | http://localhost:8081 | – |
+| Spark Worker UI | http://localhost:8082 | – |
+| Spark History Server | http://localhost:18080 | – |
+| Streamlit reporting | http://localhost:8501 | – |
+| MinIO console *(optional, `--profile minio`)* | http://localhost:9001 | `minioadmin` / `minioadmin` |

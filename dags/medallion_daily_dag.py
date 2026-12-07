@@ -5,9 +5,11 @@ layer (all 10 datasets), the Bronze DQ gate, all Silver jobs (`clients`,
 `employees_scd2`, `timesheets`, `fx_rates`, `invoices_expenses`, `crm_events`,
 `surveys`) and the Silver DQ gate. Gold tasks: `gold_department_finance` and the NLP
 bonus mart `gold_survey_comment_sentiment`, both checked by the real `dq_gold_gate`.
-The other Gold marts and the reporting refresh are `EmptyOperator` placeholders matching
-the dependency graph in `docs/STUDENT_ASSIGNMENT.md` (Section 4.4); each further mart is
-added to `GOLD_GATE_TABLES` in the PR that builds it.
+The other Gold marts are `EmptyOperator` placeholders matching the dependency graph in
+`docs/STUDENT_ASSIGNMENT.md` (Section 4.4); each further mart is added to `GOLD_GATE_TABLES`
+in the PR that builds it. `refresh_reporting_layer` verifies that every table the Streamlit
+views read exists, has the columns the views use and has DQ audit rows for the day
+(`dq/reporting_check.py`).
 """
 
 from __future__ import annotations
@@ -217,8 +219,19 @@ with DAG(
     else:
         dq_gold_gate = EmptyOperator(task_id="dq_gold_gate")
 
-    # TODO: Implement reporting cache/view refresh or verification check if applicable.
-    refresh_reporting_layer = EmptyOperator(task_id="refresh_reporting_layer")
+    # The views read Gold + dq_audit_results live (DuckDB delta_scan), so there is no cache to
+    # refresh: verify instead that every table they read exists with the columns they use and
+    # that the DQ audit has rows for the day. Missing table/column = FAIL, empty table = WARN.
+    refresh_reporting_layer = BashOperator(
+        task_id="refresh_reporting_layer",
+        bash_command=(
+            SPARK_SUBMIT
+            + "/opt/workspace/dq/reporting_check.py "
+            + RUN_ARGS
+            + f' --tables "{",".join(GOLD_GATE_TABLES)}"'
+        ),
+        retries=0,
+    )
 
     (
         sense_landing_files
