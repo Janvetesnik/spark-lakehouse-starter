@@ -2,7 +2,8 @@
 
 - `fx_rates/date=<batch_date>/part-000.json` (JSON array, 6 currency pairs, **weekdays only**)
   -> `bronze/fx_rates`. A missing Saturday/Sunday partition is expected: the job succeeds,
-  writes nothing and logs a PASS `non_empty_partition` check. A missing weekday fails.
+  leaves 0 rows for the day (the table is created empty if needed) and logs a PASS
+  `non_empty_partition` check. A missing weekday fails.
 - `invoices/date=<batch_date>/part-000.jsonl` -> `bronze/invoices`: `issued_at` / `paid_at`
   keep the raw ISO and `DD.MM.YYYY` strings; negative amounts (credit notes) are kept.
 - `expenses/date=<batch_date>/part-000.csv` -> `bronze/expenses`.
@@ -16,6 +17,7 @@ from pyspark.sql import SparkSession
 
 from spark_jobs.bronze.common import (
     BronzeDataset,
+    bronze_table_schema,
     ingest_datasets,
     json_array_reader,
     jsonl_reader,
@@ -24,12 +26,14 @@ from spark_jobs.bronze.common import (
     run_bronze_cli,
 )
 
+FX_COLUMNS = ("rate_date", "currency_from", "currency_to", "rate")
 FX_RATES = BronzeDataset(
     name="fx_rates",
-    reader=json_array_reader(("rate_date", "currency_from", "currency_to", "rate")),
-    required_columns=("rate_date", "currency_from", "currency_to", "rate"),
+    reader=json_array_reader(FX_COLUMNS),
+    required_columns=FX_COLUMNS,
     key_columns=("rate_date", "currency_from", "currency_to"),
     weekdays_only=True,
+    empty_schema=bronze_table_schema(FX_COLUMNS, raw_record=False),
 )
 INVOICES = BronzeDataset(
     name="invoices",

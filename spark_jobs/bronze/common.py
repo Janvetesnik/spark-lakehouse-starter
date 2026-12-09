@@ -9,6 +9,11 @@ Bronze contract (`docs/STUDENT_ASSIGNMENT.md`, Section 4.2.A):
 - Idempotency: daily tables are partitioned by `_batch_date` and only the target
   partition is atomically replaced (Delta `replaceWhere`); full loads overwrite the
   table (older snapshots stay available through Delta time travel).
+- Days without files: datasets that may legitimately miss a day (weekday-only `fx_rates`,
+  pulse-only `employee_surveys`) delete any stale rows of that day (a re-run after a file was
+  withdrawn leaves 0 rows) and create the empty table on the first such day, so the table is
+  always readable. A missing MANDATORY daily file is an incident: its Bronze data is left
+  untouched and the hard `non_empty_partition` check stops the run.
 - DQ: every table writes its Bronze checks to `dq_audit_results` in ONE call; the
   job raises `DQGateFailedError` after auditing when a hard check fails.
 - Backfill (`--end-date`): days are processed in chunks (default 31). Per chunk every daily
@@ -30,7 +35,7 @@ from functools import reduce
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import DateType, StringType, StructField, StructType
+from pyspark.sql.types import DateType, StringType, StructField, StructType, TimestampType
 
 from dq.checks import check_duplicate_rate, check_non_empty_partition, check_required_columns
 from dq.framework import DQCheckResult, check_not_null, enforce_dq_gate, write_audit_results
@@ -61,10 +66,18 @@ class BronzeDataset:
     full_load_file: str | None = None  # e.g. "projects.csv" for full-load datasets
     weekdays_only: bool = False  # fx_rates: no files on Saturdays/Sundays
     optional: bool = False  # employee_surveys: files only on pulse-wave days
+    # Schema of the Bronze table, used to create it empty before its first delivery
+    # (only needed for datasets that may legitimately miss days, see `bronze_table_schema`).
+    empty_schema: StructType | None = None
 
     @property
     def is_full_load(self) -> bool:
         return self.full_load_file is not None
+
+    @property
+    def may_miss_days(self) -> bool:
+        """True for daily datasets whose missing day is expected (weekends / non-wave days)."""
+        return not self.is_full_load and (self.weekdays_only or self.optional)
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +86,23 @@ class BronzeDataset:
 def string_schema(columns: Sequence[str]) -> StructType:
     """All-string schema: values are kept exactly as delivered (no lossy casting)."""
     return StructType([StructField(c, StringType(), nullable=True) for c in columns])
+
+
+def bronze_table_schema(columns: Sequence[str], *, raw_record: bool) -> StructType:
+    """Exact schema a reader + `add_metadata` produce for a string-typed dataset.
+
+    `raw_record=True` for `jsonl_reader` datasets (they keep the full line), False for
+    `json_array_reader`. Used to create an empty, readable table before the first delivery.
+    """
+    fields = list(string_schema(columns).fields)
+    if raw_record:
+        fields.append(StructField(RAW_RECORD_COLUMN, StringType(), nullable=True))
+    fields += [
+        StructField("_source_file", StringType(), nullable=True),
+        StructField("_batch_date", DateType(), nullable=True),
+        StructField("_ingested_at", TimestampType(), nullable=True),
+    ]
+    return StructType(fields)
 
 
 def read_csv_raw(spark: SparkSession, path: str) -> DataFrame:
@@ -206,6 +236,33 @@ def write_daily_partitions(df: DataFrame, target_path: str, batch_dates: Sequenc
         df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(target_path)
 
 
+def clear_missing_days(
+    spark: SparkSession, dataset: BronzeDataset, target_path: str, batch_dates: Sequence[str]
+) -> None:
+    """Days without files of a dataset that may miss days: 0 rows afterwards, table readable.
+
+    - table exists: delete the rows of these days (only if there are any, so a normal
+      weekend adds no empty Delta commit);
+    - table missing: create it empty with `dataset.empty_schema`, partitioned by `_batch_date`.
+    """
+    if not batch_dates or not dataset.may_miss_days:
+        return
+    days = [date.fromisoformat(validate_batch_date(d)) for d in batch_dates]
+    if DeltaTable.isDeltaTable(spark, target_path):
+        table = DeltaTable.forPath(spark, target_path)
+        stale = F.col("_batch_date").isin(days)
+        if table.toDF().filter(stale).limit(1).count():
+            table.delete(stale)
+    elif dataset.empty_schema is not None:
+        (
+            spark.createDataFrame([], dataset.empty_schema)
+            .write.format("delta")
+            .mode("overwrite")
+            .partitionBy("_batch_date")
+            .save(target_path)
+        )
+
+
 def write_full_load(df: DataFrame, target_path: str) -> None:
     """Overwrite a full-load table (previous snapshots remain in Delta history)."""
     df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(target_path)
@@ -293,8 +350,10 @@ def ingest_dataset(
         results = bronze_checks(written, dataset, run_id=run_id, batch_date=batch_date)
         row_count = written.count()
     else:
-        # Nothing delivered: allowed for weekend fx_rates and pulse surveys,
-        # otherwise a hard `non_empty_partition` failure. Existing data is untouched.
+        # Nothing delivered: allowed for weekend fx_rates and pulse surveys (stale rows of
+        # the day are removed, the table is created if needed), otherwise a hard
+        # `non_empty_partition` failure that leaves the existing Bronze data untouched.
+        clear_missing_days(spark, dataset, target_path, [batch_date])
         results = [
             check_non_empty_partition(
                 _empty_partition_df(spark, batch_date),
@@ -370,8 +429,9 @@ def ingest_dataset_days(
 ) -> tuple[dict[str, int], list[DQCheckResult]]:
     """Ingest several days of one DAILY dataset with a single Delta write.
 
-    Days without files are not touched (exactly like the single-day path) and only get
-    the `non_empty_partition` check. Returns (rows per day, DQ results); nothing is
+    Days without files are handled exactly like the single-day path (`clear_missing_days`
+    for datasets that may miss days, one delete per chunk) and get the
+    `non_empty_partition` check. Returns (rows per day, DQ results); nothing is
     audited here, the caller writes the audit once per chunk.
     """
     days = [validate_batch_date(d) for d in days]
@@ -384,6 +444,7 @@ def ingest_dataset_days(
     counts = dict.fromkeys(days, 0)
     results: list[DQCheckResult] = []
     written: DataFrame | None = None
+    clear_missing_days(spark, dataset, target_path, [d for d in days if d not in loaded])
     if loaded:
         frames = [
             add_metadata(
