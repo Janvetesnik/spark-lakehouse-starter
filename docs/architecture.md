@@ -330,7 +330,7 @@ sense_landing_files
   → dq_silver_gate
   → gold_marts  [5 marts, parallel]
   → dq_gold_gate
-  → refresh_reporting_layer
+  → refresh_reporting_layer  [dq/reporting_check.py]
 ```
 - **Parameterised:** every task gets `--batch-date "{{ ds }}" --run-id "{{ run_id }}"`, so one
   DAG run = one logical day. Scheduled daily runs and backfills share the same code path.
@@ -359,6 +359,15 @@ sense_landing_files
   key counts as "already delivered" for day D exactly as in the day-by-day rule. Unit tests prove
   chunked == day by day (tables and audit). Airflow runs one day per DAG run and uses the
   unchanged single-day path.
+- **`refresh_reporting_layer` is a check, not a cache refresh** (PR #22): the views read Gold and
+  `dq_audit_results` live through DuckDB, so there is nothing to refresh. The last task runs
+  `dq/reporting_check.py` over `GOLD_GATE_TABLES`:
+  - every table a view reads must exist and contain every column the view uses (FAIL otherwise:
+    the dashboard would break);
+  - an empty table is a WARN, e.g. no comments before the first pulse wave;
+  - `dq_audit_results` must have rows for the `batch_date`.
+  The column contract is unit-tested against the column lists in `reporting/*_metrics.py`, so a
+  renamed Gold column fails CI before it can break a view.
 - **Same user for Airflow and Spark (UID 185):** both write to the bind-mounted `./lakehouse`.
 
 ### 7.2 Evidence (real data, 3–6 Dec 2026)
@@ -377,6 +386,7 @@ sense_landing_files
 | All Gold marts rebuilt on 200 days after the Silver backfill (batch 2026-07-19): `gold_project_profitability` 5,600 rows = 800 projects × 7 months, 61,832 invoices and 370,596 timesheets reconciled, 0 timesheets without a point-in-time rate, net revenue EUR 354,424,355.44 (Silver 354,424,355.10, per-row rounding), labor cost EUR 60,758,510.57; `gold_department_finance` 294 rows, Σ `expense_count` 92,264 = `silver_expenses`; `gold_survey_comment_sentiment` 21,099 comments (8,709 positive / 7,658 neutral / 4,732 negative); Gold gate **24 PASS / 0 WARN / 0 FAIL** | `docs/img/gold_200d_gate_all_pass.png` |
 | Full DAG green for 2026-07-19 (last dev day): all 26 tasks incl. Silver finance, `build_department_finance`, `build_survey_comment_sentiment` and the three gates; 1 h 44 min (Bronze ≈ 35, Silver ≈ 60, Gold + gates ≈ 8 min) | `docs/img/airflow_2026-07-19_full_finance_gold_green.png` |
 | Full-pipeline idempotency: Airflow re-run (Clear) of 2026-07-19, `check_idempotency.py compare` → `RESULT: ALL OK`: 31 Delta tables identical (rows + content hash), DQ statuses identical, audit 9,238 → 9,238 rows | `docs/img/idempotency_2026-07-19_all_ok.png` |
+| Reporting layer check (`refresh_reporting_layer`, PR #22) for 2026-07-19: the 4 Gold tables + `dq_audit_results` exist, have every column the views read and are non-empty, and the audit has 128 rows for the day → **16 PASS / 0 WARN / 0 FAIL**; `airflow tasks test medallion_daily_pipeline refresh_reporting_layer 2026-07-19` → `SUCCESS` | `docs/img/airflow_reporting_check_2026-07-19.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
 
 ![DAG run 2026-01-05](img/airflow_2026-01-05_full_silver_green.png)
@@ -386,6 +396,7 @@ sense_landing_files
 ![Idempotency re-run 2026-07-19](img/idempotency_2026-07-19_all_ok.png)
 ![Silver coverage after the 200-day backfill](img/silver_200d_coverage_complete.png)
 ![Gold on 200 days, Gold gate](img/gold_200d_gate_all_pass.png)
+![Reporting layer check in Airflow](img/airflow_reporting_check_2026-07-19.png)
 
 ### 7.3 Reporting layer (`reporting/`)
 - **Streamlit + DuckDB `delta_scan`** (`reporting/db.py`): DuckDB reads the Delta tables directly
@@ -398,6 +409,8 @@ sense_landing_files
 - **Views read only Gold and DQ tables** (rubric): View 1 Finance & Profitability (Role B, done),
   View 2 HR, Attrition & eNPS (Role A), View 3 CRM Engagement (Role C), View 4 Pipeline & DQ
   Health (Role D, done).
+- **Checked after every DAG run** by `refresh_reporting_layer` (§7.1): a missing Gold table or
+  column stops the run at the end of the DAG instead of surfacing as a broken dashboard.
 - **View 1 KPIs** (`reporting/views/finance.py`, logic in `reporting/finance_metrics.py`,
   definitions also shown in the app; sources `gold_project_profitability`,
   `gold_project_summary`, `gold_department_finance`):
