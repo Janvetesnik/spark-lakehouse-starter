@@ -4,7 +4,8 @@
   nested `payload` object is kept as raw JSON text (parsed per `event_type` in Silver).
 - `employee_surveys/date=<batch_date>/part-000.jsonl` -> `bronze/employee_surveys`: the
   nested `answers` array is kept as raw JSON text. Surveys arrive only on pulse-wave
-  days, so a missing partition is allowed (logged as PASS with 0 rows).
+  days, so a missing partition is allowed (logged as PASS with 0 rows; the table is created
+  empty before the first wave and stale rows of a re-run day without a file are removed).
 
 Both tables also keep the full raw line in `_raw_record`.
 See `spark_jobs/bronze/common.py` for the shared Bronze contract.
@@ -16,6 +17,7 @@ from pyspark.sql import SparkSession
 
 from spark_jobs.bronze.common import (
     BronzeDataset,
+    bronze_table_schema,
     ingest_datasets,
     jsonl_reader,
     parse_bronze_args,
@@ -28,21 +30,14 @@ CRM_EVENTS = BronzeDataset(
     required_columns=("event_id", "client_id", "event_type", "timestamp", "payload"),
     key_columns=("event_id",),
 )
+SURVEY_COLUMNS = ("survey_id", "emp_id", "submitted_at", "enps_score", "overall_comment", "answers")
 EMPLOYEE_SURVEYS = BronzeDataset(
     name="employee_surveys",
-    reader=jsonl_reader(
-        ("survey_id", "emp_id", "submitted_at", "enps_score", "overall_comment", "answers")
-    ),
-    required_columns=(
-        "survey_id",
-        "emp_id",
-        "submitted_at",
-        "enps_score",
-        "overall_comment",
-        "answers",
-    ),
+    reader=jsonl_reader(SURVEY_COLUMNS),
+    required_columns=SURVEY_COLUMNS,
     key_columns=("survey_id",),
     optional=True,
+    empty_schema=bronze_table_schema(SURVEY_COLUMNS, raw_record=True),
 )
 DATASETS = (CRM_EVENTS, EMPLOYEE_SURVEYS)
 

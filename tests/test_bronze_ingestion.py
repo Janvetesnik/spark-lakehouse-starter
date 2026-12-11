@@ -5,13 +5,16 @@ Covered Bronze requirements (`docs/STUDENT_ASSIGNMENT.md`, Section 4.2.A):
 - zero lossy transformations (raw strings, raw nested JSON, raw JSONL line),
 - idempotent re-runs (daily partitions replaced, full loads overwritten, no duplicate
   rows in Bronze nor in `dq_audit_results`),
-- weekday-only `fx_rates` and pulse-only `employee_surveys` handled without failing,
+- weekday-only `fx_rates` and pulse-only `employee_surveys` handled without failing: the
+  table exists (empty) before the first delivery and a re-run of a day whose file was
+  withdrawn leaves 0 rows; a missing mandatory file leaves Bronze untouched,
 - a missing mandatory partition fails hard after being audited.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import date
 from pathlib import Path
 
@@ -432,3 +435,104 @@ def test_range_backfill_fails_hard_after_auditing_the_chunk(spark, tmp_path: Pat
     assert [(r["table_name"], r["check_name"]) for r in failed] == [
         ("fx_rates", "non_empty_partition")
     ]
+
+
+# ---------------------------------------------------------------------------
+# Days without files (weekend fx_rates, non-wave surveys)
+# ---------------------------------------------------------------------------
+META = ["_source_file", "_batch_date", "_ingested_at"]
+
+
+def _rows_on(spark: SparkSession, lakehouse: Path, table: str, day: str) -> int:
+    return _bronze(spark, lakehouse, table).filter(f"_batch_date = DATE '{day}'").count()
+
+
+def test_missing_days_create_readable_empty_tables_with_the_real_schema(
+    spark, tmp_path: Path
+) -> None:
+    landing, lakehouse = _roots(tmp_path)
+    kwargs = {"landing_root": str(landing), "lakehouse_root": str(lakehouse)}
+    _write_crm_surveys(landing, FRIDAY, with_surveys=False)  # before the first wave
+    _write_crm_surveys(landing, MONDAY, with_surveys=True)
+    _write_invoices_expenses(landing, SATURDAY)  # weekend: no fx file
+    _write_invoices_expenses(landing, MONDAY)
+    _write_fx(landing, MONDAY)
+
+    ingest_crm_surveys.run(spark, FRIDAY, **kwargs)
+    ingest_finance.run(spark, SATURDAY, **kwargs)
+
+    surveys = _bronze(spark, lakehouse, "employee_surveys")
+    fx = _bronze(spark, lakehouse, "fx_rates")
+    assert surveys.count() == 0 and fx.count() == 0  # exist and are readable
+    assert surveys.columns == [*ingest_crm_surveys.SURVEY_COLUMNS, "_raw_record", *META]
+    assert fx.columns == [*ingest_finance.FX_COLUMNS, *META]
+    empty_types = {t: _bronze(spark, lakehouse, t).schema for t in ("employee_surveys", "fx_rates")}
+
+    # the first real delivery lands in the pre-created tables without a schema change
+    assert ingest_crm_surveys.run(spark, MONDAY, **kwargs)["employee_surveys"] == 2
+    assert ingest_finance.run(spark, MONDAY, **kwargs)["fx_rates"] == 6
+    for table, schema in empty_types.items():
+        loaded = _bronze(spark, lakehouse, table).schema
+        assert [(f.name, f.dataType) for f in loaded] == [(f.name, f.dataType) for f in schema]
+
+
+def test_rerun_after_withdrawn_file_leaves_zero_rows_but_keeps_mandatory_data(
+    spark, tmp_path: Path
+) -> None:
+    landing, lakehouse = _roots(tmp_path)
+    kwargs = {"landing_root": str(landing), "lakehouse_root": str(lakehouse)}
+    for day in (FRIDAY, MONDAY):
+        _write_crm_surveys(landing, day, with_surveys=True)
+        _write_invoices_expenses(landing, day)
+        _write_fx(landing, day)
+        ingest_crm_surveys.run(spark, day, **kwargs)
+        ingest_finance.run(spark, day, **kwargs)
+
+    # Friday's survey, fx and invoice files are withdrawn upstream, then Friday is re-run.
+    for dataset in ("employee_surveys", "fx_rates", "invoices"):
+        shutil.rmtree(landing / dataset / f"date={FRIDAY}")
+    ingest_crm_surveys.run(spark, FRIDAY, **kwargs)  # non-wave day: allowed
+    with pytest.raises(DQGateFailedError, match="non_empty_partition"):
+        ingest_finance.run(spark, FRIDAY, **kwargs)  # weekday fx + invoices: hard FAIL
+
+    assert _rows_on(spark, lakehouse, "employee_surveys", FRIDAY) == 0  # stale rows removed
+    assert _rows_on(spark, lakehouse, "fx_rates", FRIDAY) == 0
+    assert _rows_on(spark, lakehouse, "invoices", FRIDAY) == 2  # mandatory: left untouched
+    for table, rows in (("employee_surveys", 2), ("fx_rates", 6), ("invoices", 2)):
+        assert _rows_on(spark, lakehouse, table, MONDAY) == rows  # other days unchanged
+
+    statuses = {
+        (r["table_name"], r["status"])
+        for r in _audit(spark, lakehouse)
+        .filter(f"batch_date = DATE '{FRIDAY}' AND check_name = 'non_empty_partition'")
+        .collect()
+    }
+    assert {("employee_surveys", "PASS"), ("fx_rates", "FAIL"), ("invoices", "FAIL")} <= statuses
+
+
+def test_range_mode_handles_missing_days_like_day_by_day(spark, tmp_path: Path) -> None:
+    landing = tmp_path / "landing"
+    day_by_day, ranged = tmp_path / "lake_days", tmp_path / "lake_range"
+    days = [FRIDAY, SATURDAY, MONDAY]
+    for day in days:
+        _write_crm_surveys(landing, day, with_surveys=day == MONDAY)  # surveys only on Monday
+
+    for day in days:
+        ingest_crm_surveys.run(
+            spark, day, landing_root=str(landing), lakehouse_root=str(day_by_day)
+        )
+    kwargs = {"landing_root": str(landing), "lakehouse_root": str(ranged)}
+    ingest_datasets_range(spark, ingest_crm_surveys.DATASETS, days, **kwargs)
+
+    def per_day(lakehouse: Path) -> dict:
+        df = _bronze(spark, lakehouse, "employee_surveys")
+        return {r["_batch_date"]: r["count"] for r in df.groupBy("_batch_date").count().collect()}
+
+    assert per_day(ranged) == per_day(day_by_day) == {date.fromisoformat(MONDAY): 2}
+    assert _audit_rows(spark, ranged) == _audit_rows(spark, day_by_day)
+
+    # Monday's wave file is withdrawn and the whole range re-run: 0 survey rows remain.
+    shutil.rmtree(landing / "employee_surveys" / f"date={MONDAY}")
+    ingest_datasets_range(spark, ingest_crm_surveys.DATASETS, days, **kwargs)
+    assert _bronze(spark, ranged, "employee_surveys").count() == 0
+    assert _bronze(spark, ranged, "crm_events").count() == 6  # 2 events x 3 days, unchanged
