@@ -255,7 +255,11 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
 | Gold | `gold_department_finance` | `not_null_year_month`, `unique_department_category_year_month`, `reconciliation_no_silent_loss` | `ERROR` | grain unique; Σ `expense_count` = Silver expenses `<= batch_date` (no expense lost in the aggregation) | Fail task + Gold gate |
 | Gold | `gold_department_finance` | `not_null_department`, `not_null_category`, `department_without_headcount`, `range_billable_utilization_pct` (0–100) | `WARN` | expense department without active employees in the month; utilization outside 0–100 % (e.g. weekend work) | Log, continue |
 | Gold | `gold_survey_comment_sentiment` (NLP bonus) | `not_null_survey_id`, unique comment key, `range_sentiment_score` (−1..1), `accepted_values_sentiment_label`, `reconciliation_no_silent_loss` | `ERROR` | see `docs/nlp_comment_sentiment.md` | Fail task + Gold gate |
-| Gold | other marts | *(Roles A/B/C: unique grain, not-null keys, eNPS ∈ [−100, 100], churn label ∈ {0,1})* | `ERROR` | — | Fail task + Gold gate |
+| Gold | `gold_hr_enps_analytics` | `not_null_survey_wave`, `unique_department_seniority_level_work_mode_survey_wave`, `range_enps_score` (−100..100), `range_voluntary_attrition_rate` / `range_involuntary_attrition_rate` (0..100), `enps_categories_add_up`, `driver_avg_within_scale` (1..5), `reconciliation_no_silent_loss` | `ERROR` | grain unique; promoters + passives + detractors = respondents; every valid response of a started wave is a respondent or a repeated answer of the same employee | Fail task + Gold gate |
+| Gold | `gold_hr_enps_analytics` | `repeated_response_per_employee_wave`, `respondent_without_employee_version`, `leaver_without_churn_type` | `WARN` | an employee answered twice in a wave (latest counts); no SCD2 version on the submission day (segment `Unknown`); a leaver without voluntary/involuntary type | Log, continue |
+| Gold | `gold_employee_churn_features` | `not_null_emp_id`, `unique_emp_id`, `accepted_values_churned_within_quarter` ({0, 1}), `features_leak_free`, `label_after_cutoff`, `reconciliation_no_silent_loss`, `range_compa_ratio` (≥ 0), `range_wave1_enps_score` (0..10), `wave1_drivers_within_scale` (1..5) | `ERROR` | one row per employee active on Day 17; no feature built from data after the cut-off (`feature_max_source_date <= features_as_of`); a positive label has a termination after the cut-off | Fail task + Gold gate |
+| Gold | `gold_employee_churn_features` | `not_null_compa_ratio`, `not_null_department` | `WARN` | employee without a peer median / department | Log, continue |
+| Gold | other marts | *(Role C: unique grain, not-null keys)* | `ERROR` | — | Fail task + Gold gate |
 | Gate | bronze / silver / gold | `audit_present` | `ERROR` | every required table of the layer has audit rows for the batch | Fail gate |
 
 **Quarantine routing (`silver_quarantine/timesheets`, `dq_reasons`):** `missing_project_id`,
@@ -315,6 +319,57 @@ KPI formulas exactly as `docs/SANITY_CHECKS.md` §2.2–2.3.
 - **`gold_project_summary`** (the "overall project summary view"): one row per project of
   `silver_projects` (zeros when a project has no activity yet) with the same metrics over all
   months, plus `first_month`, `last_month`, `active_months`.
+
+### 6.6 HR marts `gold_hr_enps_analytics` + `gold_employee_churn_features` (definitions)
+Shared helpers in `spark_jobs/gold/hr_common.py`. Both marts read `silver_employees_scd2`
+**as known on a given day** (`scd2_as_of`): versions first observed after that day
+(`first_snapshot_date`) are dropped and `valid_to` / `is_current` are derived again, exactly as
+the SCD2 job would have built them on that day. A re-run of an old batch date after newer runs
+(backfill) therefore never sees terminations or raises from its future.
+
+**`gold_hr_enps_analytics`**, grain `(department, seniority_level, work_mode, survey_wave)`:
+- **Segment (point-in-time):** attributes of the SCD2 version valid on `submitted_date` for
+  respondents and on the wave's first day for the attrition cohort, never the current row.
+  Respondents without a version on that day are shown as `Unknown` (WARN).
+- **Respondent:** one valid `silver_survey_responses` row per `(emp_id, survey_wave)`; the latest
+  submission counts if an employee answered twice (WARN + counted in the reconciliation).
+- **eNPS** (`docs/SANITY_CHECKS.md` §2.1): `(promoters − detractors) / respondents × 100`;
+  promoter Q01 9–10, passive 7–8, detractor 0–6; NULL without respondents. The three counts are
+  stored, so the reporting layer recomputes eNPS for any filter instead of averaging scores.
+- **Drivers:** `avg_qXX_<dimension>` = mean valid `numeric_score` of Q02–Q10 of the segment's
+  respondents (quarantined out-of-range answers are not counted), `answers_qXX_<dimension>` =
+  number of answers (weights for re-aggregation).
+- **Attrition (headcount based, one quarter):** `headcount` = employees active on the wave's
+  first day (`is_active`, `hire_date <= d < termination_date`); `voluntary_leavers` /
+  `involuntary_leavers` = those of them whose `termination_date` lies in
+  `[wave start, wave start + 3 months)` and is known on `batch_date`;
+  `*_attrition_rate` = leavers / headcount × 100 (%). `attrition_window_end` (cut at
+  `batch_date`) and `attrition_window_complete` show whether the quarter is fully observed.
+- Only waves that started on or before `batch_date` appear: empty before 2026-01-09, waves 1
+  and 2 unchanged through the holdout (0 survey partitions); the job never fails on 0 rows.
+
+**`gold_employee_churn_features`**, grain `emp_id`, cut-off **Day 17 = 2026-01-17** (the day
+after Wave 1, 2026-01-09..16):
+- **Population:** employees active on the cut-off, attributes as known on the cut-off. Before
+  the cut-off the table is empty (the snapshot does not exist yet).
+- **Features (only data known on the cut-off):** `compa_ratio` = `hourly_rate_eur` / median
+  rate of the `(department, seniority_level)` peers active on the cut-off (§2.4 of
+  SANITY_CHECKS); `tenure_years`; `has_been_promoted`, `months_since_promotion` (since hire if
+  never promoted); `work_mode`, `distance_km`, `manager_id`; early timesheets with
+  `work_date <= cut-off` **and** `_batch_date <= cut-off` (hours summed per day:
+  `early_days_worked`, `early_total_hours`, `early_avg_daily_hours`, `early_overtime_days`
+  (> 8 h), `early_weekend_days`, `early_weekend_hours`); latest Wave 1 response:
+  `wave1_responded`, `wave1_enps_score`, `wave1_qXX_<dimension>`.
+- **Leakage proof:** `feature_max_source_date` = newest source date behind the features
+  (version's first snapshot, timesheet work/delivery date, survey submission/delivery date);
+  the hard check `features_leak_free` fails the job if it is after `features_as_of`.
+- **Label (future by definition, never a feature):** `churned_within_quarter` = 1 if the
+  termination known on `batch_date` lies in `(cut-off, cut-off + 3 months]` =
+  2026-01-18..2026-04-17 (both churn types; `label_churn_type` tells which).
+  `label_termination_date` keeps any later termination (for out-of-time labels such as churn in
+  the 70-day holdout); `label_window_end` / `label_window_complete` show how much of the quarter
+  has been observed. Features are identical for every `batch_date >= cut-off`; only the label
+  columns grow (unit-tested).
 
 ---
 
@@ -431,6 +486,18 @@ sense_landing_files
 ![View 1 Finance & Profitability: KPIs and monthly chart](img/view1_finance_kpis.png)
 ![View 1 Finance & Profitability: budget burn](img/view1_finance_budget_burn.png)
 ![View 1 Finance & Profitability: department expenses and utilization](img/view1_finance_departments.png)
+- **View 2 KPIs** (`reporting/views/hr.py`, logic in `reporting/hr_metrics.py`, definitions
+  also shown in the app; sources `gold_hr_enps_analytics`, `gold_employee_churn_features`,
+  `gold_survey_comment_sentiment`):
+  - company eNPS, respondents, % promoters / detractors, voluntary and involuntary attrition of
+    the selected wave's cohort (whether its quarter is complete is shown);
+  - eNPS by department for the selected wave and wave-over-wave per department;
+  - Q02–Q10 driver averages per wave (weighted by the number of answers);
+  - attrition by department and work mode (wave cohort) and churn by compa-ratio band
+    (< 0.85 … ≥ 1.15, Day-17 cohort, `churned_within_quarter`);
+  - filters: wave, department, seniority, work mode; the NLP comment section follows with its
+    own filters (wave, department, topic, sentiment, text search).
+  eNPS and attrition are recomputed from the filtered counts, never averaged over rows.
 - **View 4 KPIs** (definitions also shown in the app):
   - checks executed, PASS/WARN/FAIL, pass rate;
   - rows ingested per day = Σ `total_count` of Bronze `non_empty_partition`;

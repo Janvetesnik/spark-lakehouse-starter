@@ -208,6 +208,11 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
   /opt/workspace/spark_jobs/gold/build_department_finance.py --batch-date 2026-01-14
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
   /opt/workspace/spark_jobs/gold/build_survey_comment_sentiment.py --batch-date 2026-01-14
+# HR marts (Role A): eNPS per segment & wave, churn features cut at Day 17 (empty before 2026-01-17)
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/gold/build_hr_enps_analytics.py --batch-date 2026-01-14
+docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/gold/build_employee_churn_features.py --batch-date 2026-01-14
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 \
   /opt/workspace/dq/gate.py --layer gold --batch-date 2026-01-14 \
   --tables gold_department_finance,gold_survey_comment_sentiment
@@ -220,6 +225,10 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 `Reporting check batch_date=...: X PASS, Y WARN, Z FAIL` (exit code 1 on any FAIL). A WARN
 `non_empty` is expected for `gold_survey_comment_sentiment` before the first pulse wave
 (2026-01-09). On 2026-07-19 with the 4 current marts it gives 16 PASS / 0 WARN / 0 FAIL.
+
+`build_hr_enps_analytics` prints `[gold] gold_hr_enps_analytics batch_date=...: rows=...,
+waves=..., respondents=..., leavers=...` and `build_employee_churn_features` prints
+`employees=..., churned_within_quarter=..., wave1_respondents=...` (0 before 2026-01-17).
 
 `build_department_finance` prints `[gold] gold_department_finance batch_date=...: rows=...,
 expenses=..., departments=..., months=...`; `expenses` must equal the number of

@@ -1,7 +1,7 @@
 """Employee comment insights (NLP bonus) — section of View 2 "HR, Attrition & eNPS Pulse".
 
-Reads only `gold/gold_survey_comment_sentiment`. Role A's `reporting/views/hr.py` can call
-`render()` at the end of the HR view; until then `reporting/app.py` shows it in the HR tab.
+Reads only `gold/gold_survey_comment_sentiment`. `reporting/views/hr.py` calls `render()` at the
+end of the HR view.
 """
 
 from __future__ import annotations
