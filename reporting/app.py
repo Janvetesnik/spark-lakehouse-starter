@@ -15,7 +15,7 @@ from reporting.db import (
     get_table_row_count,
     table_exists,
 )
-from reporting.views import comment_insights, dq_health, finance
+from reporting.views import comment_insights, crm, dq_health, finance
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
@@ -122,14 +122,7 @@ def main() -> None:
         comment_insights.render()
 
     with tab_crm:
-        st.subheader("CRM Client Engagement (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_client_engagement`.\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Event volume by client tier and `event_type`\n"
-            "- `VIP_CORP_001` traffic share\n"
-            "- Average API latency & critical support ticket trends"
-        )
+        crm.render()
 
     with tab_dq:
         dq_health.render()

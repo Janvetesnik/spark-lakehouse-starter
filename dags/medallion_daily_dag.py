@@ -60,6 +60,7 @@ GOLD_GATE_TABLES: tuple[str, ...] = (
     "gold_project_profitability",
     "gold_project_summary",
     "gold_department_finance",
+    "gold_client_engagement",
     "gold_survey_comment_sentiment",
 )
 
@@ -195,7 +196,8 @@ with DAG(
         build_project_profitability = _gold_task("build_project_profitability")
         # Department expenses, point-in-time headcount and billable utilization (B5).
         build_department_finance = _gold_task("build_department_finance")
-        gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
+        # CRM activity per client, tier, event type and day (C4); View 3 reads it.
+        build_client_engagement = _gold_task("build_client_engagement")
         gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
         gold_employee_churn_features_todo = EmptyOperator(
             task_id="gold_employee_churn_features_todo"
