@@ -76,6 +76,17 @@ REPORTING_CONTRACT: dict[str, tuple[str, ...]] = {
         "available_hours",
         "billable_utilization_pct",
     ),
+    # View 3 CRM Client Engagement (`reporting/crm_metrics.py`)
+    "gold/gold_client_engagement": (
+        "client_id",
+        "client_tier",
+        "event_type",
+        "event_date",
+        "event_count",
+        "avg_api_latency_ms",
+        "critical_ticket_count",
+        "pipeline_arr_delta_eur",
+    ),
     # View 2 HR, NLP bonus section (`reporting/comment_metrics.py`)
     "gold/gold_survey_comment_sentiment": (
         "survey_id",
