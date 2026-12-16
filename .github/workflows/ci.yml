@@ -104,15 +104,21 @@ jobs:
   semgrep:
     name: Semgrep OSS SAST
     runs-on: ubuntu-latest
-    container:
-      image: semgrep/semgrep:latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Semgrep is installed from PyPI: same OSS engine and rule packs as the
+      # `semgrep/semgrep` Docker Hub image, whose pull is rate-limited on shared GitHub
+      # runners (HTTP 429 from auth.docker.io) and failed the job before any scan ran.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+
       - name: Run Semgrep OSS scan
         run: |
-          semgrep scan \
+          uvx semgrep scan \
             --config p/python \
             --config p/dockerfile \
             --config p/docker-compose \
