@@ -47,6 +47,8 @@ def test_contract_matches_the_views():
     fm = pytest.importorskip("reporting.finance_metrics")
     dm = pytest.importorskip("reporting.dq_metrics")
     cm = pytest.importorskip("reporting.comment_metrics")
+    crm = pytest.importorskip("reporting.crm_metrics")
+    assert REPORTING_CONTRACT["gold/gold_client_engagement"] == crm.ENGAGEMENT_COLUMNS
     assert REPORTING_CONTRACT["gold/gold_project_profitability"] == fm.PROJECT_COLUMNS
     assert REPORTING_CONTRACT["gold/gold_project_summary"] == fm.SUMMARY_COLUMNS
     assert REPORTING_CONTRACT[DESC] == fm.DEPARTMENT_COLUMNS
@@ -96,4 +98,4 @@ def test_cli_exit_codes(spark: SparkSession, tmp_path, capsys):
     assert "0 FAIL" in capsys.readouterr().out
     # default = every Gold table of the contract; the others are missing here
     assert main(args, spark=spark) == 1
-    assert len(default_gold_tables()) == 4
+    assert {"gold_department_finance", "gold_client_engagement"} <= set(default_gold_tables())
