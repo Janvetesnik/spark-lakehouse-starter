@@ -15,7 +15,7 @@ from reporting.db import (
     get_table_row_count,
     table_exists,
 )
-from reporting.views import comment_insights, dq_health, finance
+from reporting.views import dq_health, finance, hr
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
@@ -108,18 +108,7 @@ def main() -> None:
         finance.render()
 
     with tab_hr:
-        st.subheader("HR, Attrition & eNPS Pulse (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_hr_enps_analytics` "
-            "(and optional comment insights).\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Company & departmental eNPS score\n"
-            "- 10-question driver breakdown (`Q02`–`Q10`)\n"
-            "- Attrition breakdown by department, `work_mode`, and `compa_ratio` bucket\n"
-            "- Filterable written employee comments"
-        )
-        # NLP bonus section (Role D); Role A moves this call into reporting/views/hr.py.
-        comment_insights.render()
+        hr.render()  # ends with the NLP comment insights (`comment_insights.render()`)
 
     with tab_crm:
         st.subheader("CRM Client Engagement (TODO)")
