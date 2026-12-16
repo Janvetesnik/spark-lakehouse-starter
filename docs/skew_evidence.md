@@ -44,5 +44,25 @@ docker compose exec spark-master spark-submit --master spark://spark-master:7077
 docker compose exec spark-master spark-submit --master spark://spark-master:7077 /opt/workspace/scripts/skew_benchmark.py --mode broadcast
 python scripts/skew_metrics.py
 ```
-Screenshots can be taken from the History Server (stage page of the baseline run: "Summary
-Metrics" for tasks, max vs median) and added to `docs/img/`.
+
+## Spark History Server screenshots
+
+**Baseline: skewed shuffle join, stage 18** (`app-20261203150829-0031`,
+`http://localhost:18080/history/app-20261203150829-0031/stages/stage/?id=18&attempt=0`).
+The task summary of the 8 reduce tasks: median 121.6 KiB / 141,886 records, **max 875.4 KiB /
+1,094,637 records**. The largest task reads about 7x the median and about 51 % of the 2,125,650
+shuffled records of the stage: that is the `VIP_CORP_001` key on one partition. Task duration
+ranges from 60 ms (min) over 0.1 s (median) to 0.4 s (max).
+
+![Baseline stage 18: Summary Metrics for 8 completed tasks](img/skew_baseline_stage18_summary.png)
+
+**Broadcast: optimized, stage list** (`app-20261203150911-0032`,
+`http://localhost:18080/history/app-20261203150911-0032/stages/`). No stage joins events by
+shuffling them: the visible Shuffle Read / Write values are bytes to a few KiB (59 B, 2.2 KiB).
+The screenshot shows the first 7 of the 18 completed stages, newest first; the rest are Delta
+log reads. The complete numbers of all stages come from the History Server API
+(`scripts/skew_metrics.py`): the largest shuffle read or write of the whole broadcast run is
+19.2 KiB (Delta log), against 1,757.6 KiB read and 1,754.2 KiB written by the baseline join
+(stages 18 and 16).
+
+![Broadcast run: stage list with Shuffle Read / Write](img/skew_broadcast_stages.png)
