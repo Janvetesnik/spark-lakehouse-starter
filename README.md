@@ -16,6 +16,8 @@ A local **Apache Spark 3.5.5 + Delta Lake 3.3.0** lakehouse for the 4IT346 cours
 | [`docs/runbook.md`](./docs/runbook.md) | Setup, every job command, backfills, holdout procedure, idempotency check, troubleshooting |
 | [`docs/skew_evidence.md`](./docs/skew_evidence.md) | Skew analysis of the `crm_events` client join (baseline vs. broadcast) |
 | [`docs/nlp_comment_sentiment.md`](./docs/nlp_comment_sentiment.md) | NLP bonus: sentiment and topics of survey comments |
+| [`docs/handover/TerabyteMe_handover_deck.pdf`](./docs/handover/TerabyteMe_handover_deck.pdf) | Final async handover deck, 15 slides (the editable `.pptx` is next to it) |
+| [`notebooks/Demand_Forecasting_Lab_Terabyte_Me.ipynb`](./notebooks/Demand_Forecasting_Lab_Terabyte_Me.ipynb) | Day 3 lab: executed demand-forecasting notebook (Spark 4.3.0, [Colab](https://colab.research.google.com/drive/1Msz9i63IUnIzHDLB2JzgK4l_0_npKJUq)) |
 
 ---
 
@@ -35,7 +37,11 @@ A local **Apache Spark 3.5.5 + Delta Lake 3.3.0** lakehouse for the 4IT346 cours
   (Gold 54 PASS); reporting check 25 PASS / 0 FAIL.
 - Full re-run proof: `scripts/check_idempotency.py` → **36/36 Delta tables identical**, audit
   statuses identical.
-- CI: 5 checks green on `main`; 141 automated tests.
+- CI: 5 checks green on `main`; 142 tests pass (pytest).
+- Day 3 lab (Colab, Spark 4.3.0): the tuned GBT forecasts December 2016 for all 1,849 products with
+  MAE 7,714 / RMSE 26,177 (naive forecast 9,564 / 30,253); bonus: Chronos-2 zero-shot forecast.
+- 70-day holdout: not run yet, because the holdout files are not available to the team; the
+  procedure is ready in [`docs/runbook.md`](./docs/runbook.md) §4.1.
 - Evidence with screenshots: [`docs/architecture.md`](./docs/architecture.md) §7.2–7.3; holdout
   procedure: [`docs/runbook.md`](./docs/runbook.md) §4.1.
 
