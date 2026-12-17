@@ -3,13 +3,13 @@
 Wired end-to-end: landing-file sensing for all daily datasets, the complete Bronze
 layer (all 10 datasets), the Bronze DQ gate, all Silver jobs (`clients`,
 `employees_scd2`, `timesheets`, `fx_rates`, `invoices_expenses`, `crm_events`,
-`surveys`) and the Silver DQ gate. Gold tasks: `gold_department_finance` and the NLP
-bonus mart `gold_survey_comment_sentiment`, both checked by the real `dq_gold_gate`.
-The other Gold marts are `EmptyOperator` placeholders matching the dependency graph in
-`docs/STUDENT_ASSIGNMENT.md` (Section 4.4); each further mart is added to `GOLD_GATE_TABLES`
-in the PR that builds it. `refresh_reporting_layer` verifies that every table the Streamlit
-views read exists, has the columns the views use and has DQ audit rows for the day
-(`dq/reporting_check.py`).
+`surveys`) and the Silver DQ gate. All Gold marts of `docs/STUDENT_ASSIGNMENT.md`
+(Section 4.2.C) run in parallel: `gold_project_profitability` (+ project summary),
+`gold_department_finance`, `gold_client_engagement`, `gold_hr_enps_analytics`,
+`gold_employee_churn_features`, plus the NLP bonus mart `gold_survey_comment_sentiment`; all
+of them are checked by the real `dq_gold_gate`. `refresh_reporting_layer` verifies that every
+table the Streamlit views read exists, has the columns the views use and has DQ audit rows
+for the day (`dq/reporting_check.py`).
 """
 
 from __future__ import annotations
@@ -61,6 +61,8 @@ GOLD_GATE_TABLES: tuple[str, ...] = (
     "gold_project_summary",
     "gold_department_finance",
     "gold_client_engagement",
+    "gold_hr_enps_analytics",
+    "gold_employee_churn_features",
     "gold_survey_comment_sentiment",
 )
 
@@ -191,17 +193,16 @@ with DAG(
     )
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
-        # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
         # Project revenue, point-in-time labour cost and margin + project summary (B4).
         build_project_profitability = _gold_task("build_project_profitability")
         # Department expenses, point-in-time headcount and billable utilization (B5).
         build_department_finance = _gold_task("build_department_finance")
         # CRM activity per client, tier, event type and day (C4); View 3 reads it.
         build_client_engagement = _gold_task("build_client_engagement")
-        gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
-        gold_employee_churn_features_todo = EmptyOperator(
-            task_id="gold_employee_churn_features_todo"
-        )
+        # eNPS, Q02-Q10 drivers and attrition per segment and wave (A3, point-in-time SCD2).
+        build_hr_enps_analytics = _gold_task("build_hr_enps_analytics")
+        # Leak-free churn feature snapshot at day 17 / Wave 1 + churn label (A4).
+        build_employee_churn_features = _gold_task("build_employee_churn_features")
         # NLP bonus (Role D): sentiment & topics of survey comments, rebuilt every day.
         build_survey_comment_sentiment = _gold_task("build_survey_comment_sentiment")
 

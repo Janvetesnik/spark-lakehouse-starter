@@ -48,11 +48,14 @@ def test_contract_matches_the_views():
     dm = pytest.importorskip("reporting.dq_metrics")
     cm = pytest.importorskip("reporting.comment_metrics")
     crm = pytest.importorskip("reporting.crm_metrics")
+    hm = pytest.importorskip("reporting.hr_metrics")
     assert REPORTING_CONTRACT["gold/gold_client_engagement"] == crm.ENGAGEMENT_COLUMNS
     assert REPORTING_CONTRACT["gold/gold_project_profitability"] == fm.PROJECT_COLUMNS
     assert REPORTING_CONTRACT["gold/gold_project_summary"] == fm.SUMMARY_COLUMNS
     assert REPORTING_CONTRACT[DESC] == fm.DEPARTMENT_COLUMNS
     assert REPORTING_CONTRACT[AUDIT_TABLE] == dm.AUDIT_COLUMNS
+    assert REPORTING_CONTRACT["gold/gold_hr_enps_analytics"] == hm.ENPS_COLUMNS
+    assert REPORTING_CONTRACT["gold/gold_employee_churn_features"] == hm.CHURN_COLUMNS
     assert REPORTING_CONTRACT["gold/gold_survey_comment_sentiment"] == tuple(
         cm.prepare(None).columns
     )
@@ -98,4 +101,12 @@ def test_cli_exit_codes(spark: SparkSession, tmp_path, capsys):
     assert "0 FAIL" in capsys.readouterr().out
     # default = every Gold table of the contract; the others are missing here
     assert main(args, spark=spark) == 1
-    assert {"gold_department_finance", "gold_client_engagement"} <= set(default_gold_tables())
+    assert set(default_gold_tables()) == {
+        "gold_project_profitability",
+        "gold_project_summary",
+        "gold_department_finance",
+        "gold_client_engagement",
+        "gold_hr_enps_analytics",
+        "gold_employee_churn_features",
+        "gold_survey_comment_sentiment",
+    }
