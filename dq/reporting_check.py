@@ -41,6 +41,19 @@ _FINANCE_MONEY = (
     "gross_margin_eur",
 )
 
+_SEGMENTS = ("department", "seniority_level", "work_mode")
+_HR_DRIVERS = (
+    ("q02", "work_life_balance"),
+    ("q03", "compensation_fairness"),
+    ("q04", "manager_support"),
+    ("q05", "career_growth"),
+    ("q06", "role_clarity"),
+    ("q07", "team_collaboration"),
+    ("q08", "tools_and_processes"),
+    ("q09", "leadership_vision"),
+    ("q10", "recognition"),
+)
+
 # Relative table path -> columns its view reads (same order as in `reporting/*_metrics.py`).
 REPORTING_CONTRACT: dict[str, tuple[str, ...]] = {
     # View 1 Finance & Project Profitability (`reporting/finance_metrics.py`)
@@ -86,6 +99,34 @@ REPORTING_CONTRACT: dict[str, tuple[str, ...]] = {
         "avg_api_latency_ms",
         "critical_ticket_count",
         "pipeline_arr_delta_eur",
+    ),
+    # View 2 HR, Attrition & eNPS (`reporting/hr_metrics.py`)
+    "gold/gold_hr_enps_analytics": (
+        *_SEGMENTS,
+        "survey_wave",
+        "respondent_count",
+        "promoter_count",
+        "passive_count",
+        "detractor_count",
+        "enps_score",
+        *(f"avg_{q}_{d}" for q, d in _HR_DRIVERS),
+        *(f"answers_{q}_{d}" for q, d in _HR_DRIVERS),
+        "headcount",
+        "voluntary_leavers",
+        "involuntary_leavers",
+        "voluntary_attrition_rate",
+        "involuntary_attrition_rate",
+        "attrition_window_end",
+        "attrition_window_complete",
+    ),
+    "gold/gold_employee_churn_features": (
+        "emp_id",
+        *_SEGMENTS,
+        "compa_ratio",
+        "churned_within_quarter",
+        "label_churn_type",
+        "label_window_end",
+        "label_window_complete",
     ),
     # View 2 HR, NLP bonus section (`reporting/comment_metrics.py`)
     "gold/gold_survey_comment_sentiment": (
