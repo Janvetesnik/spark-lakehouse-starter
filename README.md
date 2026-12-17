@@ -1,5 +1,7 @@
 # CorpTech Enterprise Lakehouse – Medallion Pipeline (team Terabyte Me)
 
+[![CI](https://github.com/Janvetesnik/spark-lakehouse-starter/actions/workflows/ci.yml/badge.svg)](https://github.com/Janvetesnik/spark-lakehouse-starter/actions/workflows/ci.yml)
+
 A local **Apache Spark 3.5.5 + Delta Lake 3.3.0** lakehouse for the 4IT346 course project. It covers:
 - the Medallion layers (`Bronze → Silver → Gold`);
 - a hard/soft **Data Quality** framework with quarantine tables and a persisted `dq_audit_results`;
@@ -25,6 +27,17 @@ A local **Apache Spark 3.5.5 + Delta Lake 3.3.0** lakehouse for the 4IT346 cours
 | B – Finance | Farid Hajizada | `silver_projects` / `silver_invoices` / `silver_expenses` (FX to EUR), `gold_project_profitability` + `gold_project_summary`, View 1 Finance |
 | C – CRM, surveys, FX | Jiří Husák | `silver_fx_rates_daily` (forward-fill), `silver_crm_events` (skew-aware join), survey responses/answers, Gold client engagement, View 3 CRM |
 | D – Integration | Jan Vetešník | Bronze (all 10 datasets), DQ framework and gates, Airflow DAG, CI, range backfills, idempotency check, `gold_department_finance`, NLP bonus mart, View 4 DQ Health, docs |
+
+## Status (17 Dec 2026)
+- All 10 feeds, every Silver table and the 5 required Gold marts (+ `gold_project_summary` and the
+  NLP bonus mart) are built on the 200 dev days (2026-01-01 – 2026-07-19); all 4 views are live.
+- Final Airflow run for 2026-07-19: **23/23 tasks green** in 2 h 44 min; all three DQ gates 0 FAIL
+  (Gold 54 PASS); reporting check 25 PASS / 0 FAIL.
+- Full re-run proof: `scripts/check_idempotency.py` → **36/36 Delta tables identical**, audit
+  statuses identical.
+- CI: 5 checks green on `main`; 141 automated tests.
+- Evidence with screenshots: [`docs/architecture.md`](./docs/architecture.md) §7.2–7.3; holdout
+  procedure: [`docs/runbook.md`](./docs/runbook.md) §4.1.
 
 ---
 

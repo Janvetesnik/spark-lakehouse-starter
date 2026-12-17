@@ -53,9 +53,9 @@ SILVER_GATE_TABLES: tuple[str, ...] = (
     "silver_survey_answers",
 )
 
-# Gold tables whose audit records the `dq_gold_gate` requires. While empty, the gate is a
-# no-op placeholder; add each mart here in the PR that builds it
-# (full list: `dq.gate.REQUIRED_TABLES["gold"]`).
+# Gold tables whose audit records the `dq_gold_gate` requires: the 6 required Gold tables of
+# `dq.gate.REQUIRED_TABLES["gold"]` plus the NLP bonus mart `gold_survey_comment_sentiment`.
+# The same list drives the reporting check (`refresh_reporting_layer`).
 GOLD_GATE_TABLES: tuple[str, ...] = (
     "gold_project_profitability",
     "gold_project_summary",
@@ -207,7 +207,7 @@ with DAG(
         build_survey_comment_sentiment = _gold_task("build_survey_comment_sentiment")
 
     # Gold DQ gate: same mechanism as the Silver gate (fails on ERROR/FAIL or missing audit
-    # rows of the tables in GOLD_GATE_TABLES); a placeholder until the first mart exists.
+    # rows of the tables in GOLD_GATE_TABLES).
     if GOLD_GATE_TABLES:
         dq_gold_gate = BashOperator(
             task_id="dq_gold_gate",

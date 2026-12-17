@@ -276,6 +276,12 @@ uv run ruff format --check .
   **1 h 44 min** (19:15–20:59 UTC). Gantt: Bronze ≈ 35 min (`ingest_finance` 15, `ingest_crm_surveys`
   13, `ingest_hr` 11), Silver ≈ 60 min (`transform_invoices_expenses` 14, `transform_surveys` 13),
   Gold + gates ≈ 8 min.
+- **16–17 Dec 2026, final run:** the full DAG for 2026-07-19 with every Gold mart wired (23 tasks:
+  all Bronze and Silver jobs, the 6 Gold jobs incl. HR eNPS, churn features and client engagement
+  on 200 days of Silver data, three gates, reporting check): **2 h 44 min 32 s** (22:30–01:15 UTC).
+  Bronze ≈ 54 min, Silver ≈ 58 min, Gold + gates + reporting check ≈ 52 min. Gates bronze 32 PASS /
+  2 WARN, silver 67 PASS / 3 WARN, gold 54 PASS, reporting check 25 PASS, all with 0 FAIL.
+  Evidence: `docs/img/airflow_2026-07-19_all_gold_green.png`, `airflow_2026-07-19_run_details.png`.
 
 Each task is a separate Spark application and at most 2 run at once, so most of the time is
 JVM/Spark start-up and Delta commits on the Windows bind mount, not data volume. Consequence:
@@ -359,6 +365,17 @@ duplicating rows.
    4,053 PASS / 219 WARN / 6 FAIL; gold 26 PASS), and `dq_audit_results` did not grow either
    (9,238 → 9,238 rows), because the audit replaces `(batch_date, layer, table_name)`.
    Evidence: `docs/img/idempotency_2026-07-19_all_ok.png`.
+
+**Final full pipeline re-run with every Gold mart (16–17 Dec 2026):**
+1. All 7 Gold tables built on 200 days, Gold gate 54 PASS / 0 FAIL;
+   `snapshot --label before_final` (36 tables: bronze 10, silver 10, silver_quarantine 9, gold 7).
+2. Airflow: unpause, **Clear** of the DAG run 2026-07-19 → all 23 tasks ran again overnight
+   (2 h 44 min, all green), then pause.
+3. `snapshot --label after_final`, `compare --before before_final --after after_final` →
+   **`RESULT: ALL OK (36 tables identical, audit statuses identical)`**: identical rows and content
+   in all 36 tables; DQ statuses bronze 4,534 PASS / 400 WARN, silver 7,628 PASS / 745 WARN /
+   2 FAIL (the 2 remaining gate self-test rows, architecture §6.3), gold 67 PASS; audit
+   13,376 → 13,376 rows.
 
 **Procedure for any layer or date range:**
 ```bash

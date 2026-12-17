@@ -191,8 +191,14 @@ At this data size wall time is within run-to-run noise. The evidence is the caus
 
 ### Spark UI Screenshots
 History Server: `http://localhost:18080` → application → stage of the join → "Summary Metrics".
-- **Baseline (Skewed):** `docs/img/skew_baseline_stage.png` *(Role C, TODO)*
-- **Optimized:** `docs/img/skew_broadcast_stage.png` *(Role C, TODO)*
+- **Baseline (Skewed):** `docs/img/skew_baseline_stage18_summary.png`: stage 18 of the shuffle
+  join, 8 reduce tasks, median 121.6 KiB, **max 875.4 KiB (~7x)**, the `VIP_CORP_001` partition.
+- **Optimized:** `docs/img/skew_broadcast_stages.png`: no stage shuffles the events; the visible
+  Shuffle Read / Write values are bytes to a few KiB.
+- Details and reproduction: [`skew_evidence.md`](./skew_evidence.md).
+
+![Baseline stage 18: Summary Metrics](img/skew_baseline_stage18_summary.png)
+![Broadcast run: stage list with Shuffle Read / Write](img/skew_broadcast_stages.png)
 
 ---
 
@@ -259,7 +265,8 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
 | Gold | `gold_hr_enps_analytics` | `repeated_response_per_employee_wave`, `respondent_without_employee_version`, `leaver_without_churn_type` | `WARN` | an employee answered twice in a wave (latest counts); no SCD2 version on the submission day (segment `Unknown`); a leaver without voluntary/involuntary type | Log, continue |
 | Gold | `gold_employee_churn_features` | `not_null_emp_id`, `unique_emp_id`, `accepted_values_churned_within_quarter` ({0, 1}), `features_leak_free`, `label_after_cutoff`, `reconciliation_no_silent_loss`, `range_compa_ratio` (≥ 0), `range_wave1_enps_score` (0..10), `wave1_drivers_within_scale` (1..5) | `ERROR` | one row per employee active on Day 17; no feature built from data after the cut-off (`feature_max_source_date <= features_as_of`); a positive label has a termination after the cut-off | Fail task + Gold gate |
 | Gold | `gold_employee_churn_features` | `not_null_compa_ratio`, `not_null_department` | `WARN` | employee without a peer median / department | Log, continue |
-| Gold | other marts | *(Role C: unique grain, not-null keys)* | `ERROR` | — | Fail task + Gold gate |
+| Gold | `gold_client_engagement` | `not_null_client_id`, `not_null_event_date`, `unique_client_id_client_tier_event_type_event_date`, `reconciliation_no_silent_loss`, `range_avg_api_latency_ms` (≥ 0), `critical_tickets_within_event_count`, `latency_only_for_api_calls` | `ERROR` | grain unique; Σ `event_count` = Silver CRM events `<= batch_date` (601,497 on 200 days); critical tickets never exceed the events of the row; latency only on API calls | Fail task + Gold gate |
+| Gold | `gold_client_engagement` | `not_null_client_tier` | `WARN` | event of a client without a tier | Log, continue |
 | Gate | bronze / silver / gold | `audit_present` | `ERROR` | every required table of the layer has audit rows for the batch | Fail gate |
 
 **Quarantine routing (`silver_quarantine/timesheets`, `dq_reasons`):** `missing_project_id`,
@@ -280,10 +287,18 @@ continues); violation of an `ERROR` check → `FAIL`. Ratio checks store the raw
   soft checks log without blocking.
 - **5 % duplicate rate** in Bronze makes the planted duplicates visible as WARN (e.g.
   2026-01-14: timesheets 366 / 3,620 = 10.1 %, expenses 50 / 672 = 7.4 %).
-- **Gate self-test rows.** The audit keeps 8 `audit_present` FAIL rows (one per Silver table)
-  from the intentional negative test of the Silver gate on 26 Nov 2026 (gate run before the
-  Silver audits existed, see runbook). They prove that a missing audit blocks the layer; they
-  are not data errors and View 4 shows them under "failures by rule & table".
+- **Gate self-test rows.** The intentional negative test of the Silver gate on 26 Nov 2026 (gate
+  run before the Silver audits existed, see runbook) wrote 8 `audit_present` FAIL rows, one per
+  Silver table. Later runs that audited the same table and batch date replaced 6 of them (the
+  audit replaces `(batch_date, layer, table_name)`); **2 remain**: `silver_employees_scd2` and
+  `silver_fx_rates_daily`. They prove that a missing audit blocks the layer; they are not data
+  errors. View 4 shows them as the only 2 FAIL rows under "DQ failures by rule & table"
+  (`docs/img/view4_dq_failures.png`).
+- **Early test batch dates.** View 4 counts 206 batch dates: the 200 dev days plus 6 batch dates
+  from late November / early December 2026 (latest 2026-12-01), written by DAG test runs on days
+  without landing files during the first Airflow tests (3–6 Dec). They hold audit rows only, no
+  data: every Bronze and Silver row count equals the 200-day total (`check_idempotency.py`
+  snapshot, 17 Dec).
 
 ### 6.4 Gold mart `gold_department_finance` (definitions)
 - **Grain** `(department, category, year_month)`; the month comes from `expense_date` and is cut
@@ -425,7 +440,7 @@ sense_landing_files
   renamed Gold column fails CI before it can break a view.
 - **Same user for Airflow and Spark (UID 185):** both write to the bind-mounted `./lakehouse`.
 
-### 7.2 Evidence (real data, 3–6 Dec 2026)
+### 7.2 Evidence (real data, 3–17 Dec 2026)
 | Evidence | File |
 | :--- | :--- |
 | Full DAG green for Friday 2026-01-02 (Bronze, Bronze gate, HR Silver, Silver gate) | `docs/img/airflow_2026-01-02_graph_green.png` |
@@ -443,6 +458,9 @@ sense_landing_files
 | Full-pipeline idempotency: Airflow re-run (Clear) of 2026-07-19, `check_idempotency.py compare` → `RESULT: ALL OK`: 31 Delta tables identical (rows + content hash), DQ statuses identical, audit 9,238 → 9,238 rows | `docs/img/idempotency_2026-07-19_all_ok.png` |
 | Reporting layer check (`refresh_reporting_layer`, PR #22) for 2026-07-19: the 4 Gold tables + `dq_audit_results` exist, have every column the views read and are non-empty, and the audit has 128 rows for the day → **16 PASS / 0 WARN / 0 FAIL**; `airflow tasks test medallion_daily_pipeline refresh_reporting_layer 2026-07-19` → `SUCCESS` | `docs/img/airflow_reporting_check_2026-07-19.png` |
 | Re-run idempotency (Bronze days 1-14 re-run manually and again by Airflow: identical 25 metrics, `RESULT: ALL OK`, 0 FAIL; audit 338 → 374 PASS only because Airflow added reference-table checks for 3 more batch dates, see runbook §idempotency) | `docs/img/bronze_idempotency_rerun.png` |
+| HR and CRM Gold marts on 200 days (16 Dec, PRs #25 and #27, batch 2026-07-19): `gold_hr_enps_analytics` 174 rows, 2 waves, 1,943 respondents (= all valid Silver responses), 99 leavers; `gold_employee_churn_features` 1,200 employees, 40 churned within the quarter, 990 wave-1 respondents (`features_leak_free` PASS); `gold_client_engagement` 188,326 rows, 601,497 events (= `silver_crm_events`), 300 clients, 200 days; Gold gate for the day (all 7 Gold tables) **54 PASS / 0 WARN / 0 FAIL** | `docs/img/view2_hr_enps.png`, `docs/img/view3_crm_engagement.png` |
+| **Final full DAG run** for 2026-07-19 with every Gold mart wired (night 16→17 Dec, branch `feature/wire-all-gold`): all **23 tasks** green in **2 h 44 min 32 s** (22:30–01:15 UTC; Bronze ≈ 54 min, Silver ≈ 58 min, Gold + gates + reporting check ≈ 52 min); gates bronze 32 PASS / 2 WARN / 0 FAIL, silver 67 / 3 / 0, gold 54 / 0 / 0; `refresh_reporting_layer` (7 Gold tables + audit) **25 PASS / 0 WARN / 0 FAIL** | `docs/img/airflow_2026-07-19_all_gold_green.png`, `docs/img/airflow_2026-07-19_run_details.png` |
+| **Final full-pipeline idempotency** (17 Dec): snapshot `before_final` → Airflow **Clear** of 2026-07-19 (the run above) → snapshot `after_final` → `check_idempotency.py compare` → **`RESULT: ALL OK (36 tables identical, audit statuses identical)`**: bronze 10, silver 10, silver_quarantine 9 and gold 7 tables identical (rows + content hash); DQ statuses bronze 4,534 PASS / 400 WARN, silver 7,628 PASS / 745 WARN / 2 FAIL (gate self-test rows, §6.3), gold 67 PASS; audit 13,376 → 13,376 rows | `lakehouse/_idempotency/before_final.json`, `after_final.json` (local, not in git) |
 
 ![DAG run 2026-01-05](img/airflow_2026-01-05_full_silver_green.png)
 ![DAG run 2026-01-02](img/airflow_2026-01-02_graph_green.png)
@@ -452,6 +470,8 @@ sense_landing_files
 ![Silver coverage after the 200-day backfill](img/silver_200d_coverage_complete.png)
 ![Gold on 200 days, Gold gate](img/gold_200d_gate_all_pass.png)
 ![Reporting layer check in Airflow](img/airflow_reporting_check_2026-07-19.png)
+![Final DAG run 2026-07-19: all 23 tasks green](img/airflow_2026-07-19_all_gold_green.png)
+![Final DAG run 2026-07-19: run details (success, 02:44:32)](img/airflow_2026-07-19_run_details.png)
 
 ### 7.3 Reporting layer (`reporting/`)
 - **Streamlit + DuckDB `delta_scan`** (`reporting/db.py`): DuckDB reads the Delta tables directly
@@ -462,8 +482,9 @@ sense_landing_files
   `reporting/app.py`. Metric logic is kept in pure pandas modules (e.g.
   `reporting/dq_metrics.py`) so it is unit-tested without Streamlit.
 - **Views read only Gold and DQ tables** (rubric): View 1 Finance & Profitability (Role B, done),
-  View 2 HR, Attrition & eNPS (Role A), View 3 CRM Engagement (Role C), View 4 Pipeline & DQ
-  Health (Role D, done).
+  View 2 HR, Attrition & eNPS (Role A, done), View 3 CRM Engagement (Role C, done), View 4
+  Pipeline & DQ Health (Role D, done). Screenshots of all four on the final 200-day data are at
+  the end of this section.
 - **Checked after every DAG run** by `refresh_reporting_layer` (§7.1): a missing Gold table or
   column stops the run at the end of the DAG instead of surfacing as a broken dashboard.
 - **View 1 KPIs** (`reporting/views/finance.py`, logic in `reporting/finance_metrics.py`,
@@ -498,6 +519,18 @@ sense_landing_files
   - filters: wave, department, seniority, work mode; the NLP comment section follows with its
     own filters (wave, department, topic, sentiment, text search).
   eNPS and attrition are recomputed from the filtered counts, never averaged over rows.
+  Evidence (final data, batch 2026-07-19, Wave 2): eNPS −69.5, 953 respondents, 6.72 %
+  promoters / 76.18 % detractors, voluntary attrition 4.92 %, involuntary 0.58 %.
+- **View 3 KPIs** (`reporting/views/crm.py`, logic in `reporting/crm_metrics.py`, definitions
+  also shown in the app; source `gold_client_engagement`):
+  - events, `VIP_CORP_001` share (VIP events ÷ all selected events), average API latency
+    (weighted by the number of calls, never an average of daily averages), critical support
+    tickets, pipeline ARR change (signed Σ of contract renewals), active clients;
+  - events by client tier and event type, `VIP_CORP_001` vs. all other clients per event type;
+  - trends: API latency per day, critical tickets per day, ARR change by tier, busiest clients;
+  - filters: event date range, client tier, event type.
+  Evidence (final data, 200 days): 601,497 events, `VIP_CORP_001` 45.03 %, avg API latency
+  421 ms, 23,918 critical tickets, 300 active clients.
 - **View 4 KPIs** (definitions also shown in the app):
   - checks executed, PASS/WARN/FAIL, pass rate;
   - rows ingested per day = Σ `total_count` of Bronze `non_empty_partition`;
@@ -507,3 +540,15 @@ sense_landing_files
   - quarantine reasons (`unnest(dq_reasons)` over `silver_quarantine/*`);
   - run history with gate outcome (BLOCKED if a run has a FAIL).
   The audit keeps the latest run per `(batch_date, layer, table)`, so re-runs never double-count.
+  Evidence (final data, 17 Dec): 13,376 checks, 12,229 PASS / 1,145 WARN / 2 FAIL (the gate
+  self-test rows, §6.3), pass rate 91.4 %; the final DAG run `manual__2026-07-19…` shows
+  153 PASS / 5 WARN / 0 FAIL over 27 tables, gate outcome PASSED.
+
+![View 2 HR: eNPS KPIs, eNPS by department and wave over wave](img/view2_hr_enps.png)
+![View 2 HR: Q02–Q10 drivers and attrition breakdown (department, work mode, compa ratio)](img/view2_hr_drivers_attrition.png)
+![View 3 CRM: KPIs and event volume by tier and event type](img/view3_crm_engagement.png)
+![View 3 CRM: latency, critical tickets, ARR change and busiest clients](img/view3_crm_trends.png)
+![View 4 DQ health: KPIs and daily rows ingested vs. quarantined](img/view4_dq_health.png)
+![View 4 DQ health: quarantine ratio per Silver table with the 8 % line](img/view4_quarantine_ratio.png)
+![View 4 DQ health: failures by rule & table](img/view4_dq_failures.png)
+![View 4 DQ health: quarantine reasons](img/view4_quarantine_reasons.png)
